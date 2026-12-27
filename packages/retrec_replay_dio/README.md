@@ -10,12 +10,12 @@ Use the same release tag for both packages:
 dependencies:
   retrec_replay:
     git:
-      url: https://github.com/CorynAI/flutter-replay-releases.git
+      url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay
       ref: v1.0.3
   retrec_replay_dio:
     git:
-      url: https://github.com/CorynAI/flutter-replay-releases.git
+      url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay_dio
       ref: v1.0.3
 ```

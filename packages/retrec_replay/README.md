@@ -9,13 +9,13 @@ Network integrations: [`retrec_replay_http`](../retrec_replay_http) for `package
 
 ## Quick start
 
-Install it from the [releases repository](https://github.com/CorynAI/flutter-replay-releases) at a release tag:
+Install it from the [releases repository](https://github.com/Retrec/flutter-replay-releases) at a release tag:
 
 ```yaml
 dependencies:
   retrec_replay:
     git:
-      url: https://github.com/CorynAI/flutter-replay-releases.git
+      url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay
       ref: v1.0.3
 ```
@@ -284,7 +284,7 @@ you release.
 
 If you find sensitive content in a capture, remove the affected sessions in the Dashboard or through the API, stop
 recording with the Dashboard's remote configuration until the cause is fixed, and report the case at
-[github.com/CorynAI/coryn-issues](https://github.com/CorynAI/coryn-issues).
+[github.com/Retrec/retrec-issues](https://github.com/Retrec/retrec-issues).
 
 A custom render object must paint `RetrecHide` with `PaintingContext.paintChild`, as Flutter requires. If it calls the
 hide's `paint` itself, the hidden content lands in its own picture, where no mask reaches it. **To protect your users'

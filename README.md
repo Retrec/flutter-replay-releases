@@ -17,7 +17,7 @@ Add the packages as git dependencies at a release tag (the latest is `v1.0.3`), 
 dependencies:
   retrec_replay:
     git:
-      url: https://github.com/CorynAI/flutter-replay-releases.git
+      url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay
       ref: v1.0.3
 ```
