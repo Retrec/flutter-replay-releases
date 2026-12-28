@@ -1,6 +1,6 @@
 name: retrec_replay
 description: Retrec Session Replay SDK for Flutter. Records UI captures with masking of widgets wrapped in RetrecHide, states, events, screens and API requests through the Retrec Android SDK.
-version: 1.0.3
+version: 1.0.6
 publish_to: none
 
 environment:

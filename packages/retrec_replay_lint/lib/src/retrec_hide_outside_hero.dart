@@ -83,9 +83,18 @@ class _Visitor extends SimpleAstVisitor<void> {
       }
 
       final placeholderArg = namedArgumentNode(call.argumentList, 'placeholderBuilder');
-      if (placeholderArg != null && !index.containsEnabledRetrecHide(placeholderArg.argumentExpression)) {
+      if (placeholderArg != null &&
+          !(childHasHide && _usesHeroChild(placeholderArg.argumentExpression)) &&
+          !index.containsEnabledRetrecHide(placeholderArg.argumentExpression)) {
         rule.reportAtNode(placeholderArg, diagnosticCode: RetrecHideOutsideHero.shuttleMissingHideCode);
       }
     }
+  }
+
+  /// Whether a `placeholderBuilder` closure shows the Hero's child it is given, which brings its own hide.
+  static bool _usesHeroChild(Expression builder) {
+    if (builder is! FunctionExpression) return false;
+    final child = builder.parameters?.parameters.elementAtOrNull(2)?.name?.lexeme;
+    return child != null && readIdentifierNames(builder.body).contains(child);
   }
 }

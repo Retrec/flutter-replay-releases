@@ -3,7 +3,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 
 import 'retrec_hidden_layers.dart';
-import 'retrec_mask_history.dart' show isTransformingAnnotation;
+import 'retrec_hide.dart';
+import 'retrec_layer_geometry.dart';
 
 /// Outcome of [RetrecSceneMasker.build].
 sealed class RetrecMaskedSceneResult {
@@ -12,28 +13,16 @@ sealed class RetrecMaskedSceneResult {
 
 /// A masked image of the root, ready for read-back. The caller owns [image].
 final class RetrecMaskedImage extends RetrecMaskedSceneResult {
-  const RetrecMaskedImage(
-    this.image, {
-    required this.hasLiveTextures,
-    required this.isOvermasked,
-    required this.hasBackdropFilter,
-    required this.platformViews,
-  });
+  const RetrecMaskedImage(this.image, {required this.liveTextureIds, required this.isOvermasked});
 
   final ui.Image image;
 
-  /// Unhidden, unfrozen textures can change without producing a Dart frame. Exclude textures that clips
-  /// or image bounds keep offscreen from this polling hint.
-  final bool hasLiveTextures;
+  /// The unhidden, unfrozen textures, which can change without producing a Dart frame. Textures that clips or image
+  /// bounds keep offscreen are left out.
+  final Set<int> liveTextureIds;
 
   /// A mask that covers more than what the app hides put a pixel on the image.
   final bool isOvermasked;
-
-  /// An unhidden backdrop filter can copy public pixels from below it to anywhere within its clip.
-  final bool hasBackdropFilter;
-
-  /// The platform-view layers drawn black outside any mask. No wide mask follows them while the capture is pending.
-  final List<PlatformViewLayer> platformViews;
 }
 
 /// The root has not painted yet; nothing to capture.
@@ -79,21 +68,23 @@ final class RetrecMaskedSceneStaleFollower extends RetrecMaskedSceneResult {
 /// Unhidden [TextureLayer]s are sampled at raster time, so their pixels may be newer than the framework frame.
 /// [PlatformViewLayer]s stay black: their native subtree cannot be inspected for hidden content.
 ///
-/// Dispatch uses exact layer types and public fields. An unknown type rejects the capture. An [AnnotatedRegionLayer]
+/// Dispatch uses exact layer types and public fields. An unknown type rejects the capture, except inside a
+/// conditional hide, whose area is then black. An [AnnotatedRegionLayer]
 /// of any value type is replayed as a plain container. If [isTransformingAnnotation] detects a child transform,
 /// the capture is rejected. While
 /// anything is private, so does a [FollowerLayer] that no [RenderFollowerLayer] painted: the walk never checked it.
 /// That holds inside a hidden unlinked follower and below a wide mask other than the root's too, whose subtrees are
-/// otherwise left out unwalked. Above the root, such a layer masks the root whole (`collectHiddenLayers`); in a frame
-/// produced while a capture is pending, it discards that capture (`resolvePendingPolicy`). The first time, the old
+/// otherwise left out unwalked. Above the root, such a layer masks the root whole (`collectHiddenLayers`). The first time, the old
 /// layer of a stock follower makes the scene [RetrecMaskedSceneStaleFollower] instead of rejected.
 ///
 /// While a hide's content can be in the picture of a custom parent that painted it itself
 /// ([RetrecHiddenLayers.isHidePaintedDirectly]), no mask can cover it: the frame is rejected with
 /// [hidePaintedDirectlyRejection] before anything is drawn, also when the root is masked whole for another reason.
 final class RetrecSceneMasker {
-  RetrecSceneMasker(RetrecHiddenLayers hidden)
+  /// [blackConditionals] are the conditional hides that apply ([resolveBlackConditionals]).
+  RetrecSceneMasker(RetrecHiddenLayers hidden, {this._blackConditionals = const {}})
     : _hidden = hidden.masks,
+      _conditionals = hidden.conditionals,
       _wide = hidden.wide,
       _trackedFollowers = hidden.trackedFollowers,
       _isStaleFollower = hidden.isStaleFollower,
@@ -102,6 +93,8 @@ final class RetrecSceneMasker {
   /// Hidden layers mapped to their mask rectangle in the layer's own coordinates.
   final Map<Layer, Rect> _hidden;
   final Set<Layer> _wide;
+  final Map<ContainerLayer, RenderRetrecHide>? _conditionals;
+  final Set<Layer> _blackConditionals;
 
   /// The follower layers whose links the walk checked; null if nothing is private.
   final Set<FollowerLayer>? _trackedFollowers;
@@ -120,10 +113,8 @@ final class RetrecSceneMasker {
   static const _untracked = 'FollowerLayer without RenderFollowerLayer';
   static const _transformingAnnotation = 'AnnotatedRegionLayer with a transform';
   String? _rejection;
-  bool _hasLiveTextures = false;
+  final Set<int> _liveTextureIds = <int>{};
   bool _isOvermasked = false;
-  bool _hasBackdropFilter = false;
-  final List<PlatformViewLayer> _platformViews = <PlatformViewLayer>[];
 
   /// The part of the image that what is added now can reach, in its coordinates; null below a transform or a filter
   /// that can move pixels.
@@ -166,13 +157,7 @@ final class RetrecSceneMasker {
     try {
       final image = scene.toImageSync(width, height);
       try {
-        return RetrecMaskedImage(
-          image,
-          hasLiveTextures: _hasLiveTextures,
-          isOvermasked: _isOvermasked,
-          hasBackdropFilter: _hasBackdropFilter,
-          platformViews: _platformViews,
-        );
+        return RetrecMaskedImage(image, liveTextureIds: _liveTextureIds, isOvermasked: _isOvermasked);
       } catch (_) {
         image.dispose();
         rethrow;
@@ -216,6 +201,8 @@ final class RetrecSceneMasker {
       _addMask(builder, layer, mask);
       return;
     }
+    final conditional = _conditionals?[layer];
+    if (conditional != null) return _addConditional(builder, layer as ContainerLayer, conditional.maskRect);
     final type = layer.runtimeType;
     if (type == PictureLayer) return _addPicture(builder, layer as PictureLayer);
     if (type == OffsetLayer) return _addOffset(builder, layer as OffsetLayer);
@@ -252,7 +239,6 @@ final class RetrecSceneMasker {
   }
 
   void _addPlatformView(ui.SceneBuilder builder, PlatformViewLayer layer) {
-    _platformViews.add(layer);
     _isOvermasked |= _isDrawn(layer.rect);
     _addBlack(builder, layer.rect);
   }
@@ -299,7 +285,8 @@ final class RetrecSceneMasker {
     if (visible == null) return true;
     final reach = visible.inflate(_pixel);
     if (!rect.isFinite || !reach.isFinite) return true;
-    return reach.overlaps(Rect.fromPoints(rect.topLeft, rect.bottomRight));
+    // Clips that do not meet leave a rectangle with swapped edges, which can still overlap a larger one.
+    return !reach.isEmpty && reach.overlaps(Rect.fromPoints(rect.topLeft, rect.bottomRight));
   }
 
   void _addChildrenWithin(ui.SceneBuilder builder, ContainerLayer container, Rect? visible) {
@@ -343,7 +330,7 @@ final class RetrecSceneMasker {
   /// Always add the texture. A Dart frame that scrolls it back into view updates the polling hint.
   /// A backdrop filter copies only drawn pixels, so a texture its clips keep off the image cannot reach it that way.
   void _addTexture(ui.SceneBuilder builder, TextureLayer layer) {
-    _hasLiveTextures |= !layer.freeze && _mayReachImage(layer.rect);
+    if (!layer.freeze && _mayReachImage(layer.rect)) _liveTextureIds.add(layer.textureId);
     builder.addTexture(
       layer.textureId,
       offset: layer.rect.topLeft,
@@ -483,12 +470,33 @@ final class RetrecSceneMasker {
       _rejection = 'BackdropFilterLayer without filter';
       return;
     }
-    _hasBackdropFilter = true;
     final key = layer.backdropKey;
     final backdropId = key == null ? null : _backdropIds.putIfAbsent(key, () => _backdropIds.length + 1);
     builder.pushBackdropFilter(filter, blendMode: layer.blendMode, backdropId: backdropId);
     _addChildren(builder, layer);
     builder.pop();
+  }
+
+  /// Black if it applies on this capture. Otherwise its content, clipped to [area].
+  void _addConditional(ui.SceneBuilder builder, ContainerLayer layer, Rect area) {
+    if (_blackConditionals.contains(layer)) {
+      // As below a wide mask, a custom follower layer can still carry a portal out of the area.
+      final tracked = _trackedFollowers;
+      final untracked = tracked == null ? null : firstUntrackedFollower(layer, _hidden, _wide, tracked);
+      if (untracked != null) return _rejectUntracked(untracked);
+      // Without other hidden content in reach, it is black only because a layer inside cannot be replayed.
+      _isOvermasked |=
+          !isReplayable(layer, _hidden) && _isDrawn(area.shift(layer is OffsetLayer ? layer.offset : Offset.zero));
+      return _addMask(builder, layer, area);
+    }
+    final offset = (layer as OffsetLayer).offset;
+    builder
+      ..pushOffset(offset.dx, offset.dy)
+      ..pushClipRect(area);
+    _addChildrenWithin(builder, layer, _visible?.shift(-offset).intersect(area));
+    builder
+      ..pop()
+      ..pop();
   }
 
   void _addLeader(ui.SceneBuilder builder, LeaderLayer layer) {

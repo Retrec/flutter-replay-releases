@@ -1,9 +1,33 @@
 import 'dart:ui' show PointerDeviceKind;
 
+import 'package:cupertino_ui/cupertino_ui.dart'
+    as cupertino_ui
+    show CupertinoButton, CupertinoDialogAction, CupertinoListTile, CupertinoPageScaffold;
 import 'package:flutter/gestures.dart'
-    show DoubleTapGestureRecognizer, GestureRecognizer, HitTestTarget, TapGestureRecognizer;
+    show
+        DoubleTapGestureRecognizer,
+        GestureRecognizer,
+        HitTestTarget,
+        HorizontalDragGestureRecognizer,
+        LongPressGestureRecognizer,
+        PanGestureRecognizer,
+        ScaleGestureRecognizer,
+        TapGestureRecognizer,
+        VerticalDragGestureRecognizer;
+// Legacy compatibility: apps that still use the Material and Cupertino libraries bundled with Flutter.
+// ignore: deprecated_member_use
+import 'package:flutter/cupertino.dart'
+    as flutter_cupertino
+    show CupertinoButton, CupertinoDialogAction, CupertinoListTile, CupertinoPageScaffold;
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart'
+    as flutter_material
+    show DropdownButton, DropdownMenu, DropdownMenuItem, NavigationDrawerDestination, Scaffold;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
+import 'package:material_ui/material_ui.dart'
+    as material_ui
+    show DropdownButton, DropdownMenu, DropdownMenuItem, NavigationDrawerDestination, Scaffold;
 
 import '../../../core/uitree/retrec_overlay_theater_utils.dart';
 import '../../retrec_ignore_ux_issues.dart';
@@ -50,12 +74,16 @@ final class RetrecUxHitInspectorService {
 
     var isInteractive = false;
     var hasSemanticsOnTap = false;
+    var hasGestureOnTap = false;
+    var isInert = false;
     var isDisabled = false;
     var hasPointerListenerOnPath = false;
     RenderObject? topHitTarget;
     final inherited = rootPolicy(rootElement).ignored;
     Set<RetrecUxIssue>? ignored = inherited.isEmpty ? null : inherited;
     final visited = Set<RenderObject>.identity();
+    // The disabled controls around an enabled one that takes the press.
+    final passedDisabled = Set<RenderObject>.identity();
     Set<RenderObject>? portals;
     // Content an OverlayPortal shows is off the render path of the widgets holding the portal. One lookup per press
     // finds the element showing it, which the hit-path element walks enter and whose ancestors are those widgets. It is
@@ -83,11 +111,15 @@ final class RetrecUxHitInspectorService {
       // pointer-listener flags) if any ancestor clipper clips out [globalPosition] or has a singular transform.
       var entryInteractive = false;
       var entrySemanticsOnTap = false;
+      var entryGestureOnTap = false;
+      // Whether an enabled control takes the press below a disabled one, such as the delete icon of an InputChip.
+      var isTapTaken = false;
       var entryDisabled = false;
       var entryHasPointerListener = false;
       var entryClipped = false;
       Set<RetrecUxIssue>? entryIgnored;
       List<RenderObject>? entryPortals;
+      List<RenderObject>? entryPassedDisabled;
       final entryNodes = <RenderObject>[];
       RenderObject? current = target;
       RenderObject? previous;
@@ -105,7 +137,10 @@ final class RetrecUxHitInspectorService {
         if (current is RenderSemanticsAnnotations) {
           final props = current.properties;
           if (props.enabled == false) {
-            if (RetrecOverlayTheaterUtils.tryGlobalToLocal(current, globalPosition) != null &&
+            if (isTapTaken) {
+              (entryPassedDisabled ??= <RenderObject>[]).add(current);
+            } else if (!passedDisabled.contains(current) &&
+                RetrecOverlayTheaterUtils.tryGlobalToLocal(current, globalPosition) != null &&
                 RetrecOverlayTheaterUtils.hasVisibleDescendantRenderObject(current)) {
               entryDisabled = true;
             }
@@ -113,6 +148,7 @@ final class RetrecUxHitInspectorService {
             if (props.onTap != null) {
               entrySemanticsOnTap = true;
               entryInteractive = true;
+              isTapTaken = true;
             } else if (props.button == true ||
                 props.textField == true ||
                 props.toggled != null ||
@@ -121,6 +157,11 @@ final class RetrecUxHitInspectorService {
                 props.selected != null) {
               entryInteractive = true;
             }
+          }
+        } else if (current is RenderSemanticsGestureHandler) {
+          if (current.onTap != null) {
+            entryGestureOnTap = true;
+            isTapTaken = true;
           }
         } else if (current is RenderPointerListener && !identical(current, rootRenderBox)) {
           entryHasPointerListener = true;
@@ -149,11 +190,13 @@ final class RetrecUxHitInspectorService {
           topHitTarget ??= target;
         }
         visited.addAll(entryNodes);
+        if (entryPassedDisabled != null) passedDisabled.addAll(entryPassedDisabled);
         if (entryHasPointerListener) hasPointerListenerOnPath = true;
         if (entryDisabled) isDisabled = true;
         if (entryInteractive) isInteractive = true;
         if (showsTappableSpan) hasTappableSpan = true;
         if (entrySemanticsOnTap) hasSemanticsOnTap = true;
+        if (entryGestureOnTap) hasGestureOnTap = true;
         if (entryIgnored != null) {
           ignored ??= <RetrecUxIssue>{};
           ignored.addAll(entryIgnored);
@@ -162,12 +205,20 @@ final class RetrecUxHitInspectorService {
       }
     }
 
+    // A DropdownButton showing its hint has only the listener of its detector on the path.
+    if (!isDisabled && (isInteractive || hasPointerListenerOnPath)) {
+      isDisabled = _isInDisabledControl(rootElement, visited, deviceKind, portals, portalContent);
+    }
     if (!isDisabled && hasPointerListenerOnPath) {
       final detectorMatch = _inspectGestureDetectorsOnPath(rootElement, visited, deviceKind, portals, portalContent);
       if (detectorMatch == _GestureDetectorMatch.accepted) {
         isInteractive = true;
       } else if (detectorMatch == _GestureDetectorMatch.rejectedDevice && !hasSemanticsOnTap) {
         isInteractive = false;
+      } else if (detectorMatch == _GestureDetectorMatch.none && !hasSemanticsOnTap && !hasTappableSpan) {
+        final (:isInListTile, :takesTaps) = _inspectInertTarget(rootElement, visited, portals, portalContent);
+        if (isInListTile) isInteractive = true;
+        isInert = isInteractive && !takesTaps && !hasGestureOnTap;
       }
     }
     // The span has its own recognizer, whatever the detectors around it accept.
@@ -197,6 +248,7 @@ final class RetrecUxHitInspectorService {
       visualRevision: visualRevision,
       screenRevision: screenRevision,
       isRageTapIgnoredByScreen: isRageTapIgnoredByScreen,
+      isInert: isInert && !isDisabled,
     );
   }
 
@@ -235,6 +287,10 @@ final class RetrecUxHitInspectorService {
   /// (including `excludeFromSemantics: true`) matching [deviceKind], while excluding secondary-tap-only detectors,
   /// unsupported input devices, and framework drag listeners. It enters the portal content in [portals] from the
   /// element [portalContent] finds for it, so the widgets holding the portal, which do not paint it, are skipped.
+  ///
+  /// A detector whose only tap handler is `onTap` and that holds a whole page or Navigator on the path, or is the body
+  /// of a page ([_wrapsWholeBody]) or as large as it ([_coversPage]), does not count: apps close the keyboard that way,
+  /// and blank space does not look tappable.
   _GestureDetectorMatch _inspectGestureDetectorsOnPath(
     Element root,
     Set<RenderObject> hitPathRenderObjects,
@@ -245,6 +301,12 @@ final class RetrecUxHitInspectorService {
     if (!root.mounted) return _GestureDetectorMatch.none;
     var hasAccepted = false;
     var hasRejectedDevice = false;
+    var hasPage = false;
+    Widget? pageBody;
+    // The box of the innermost page's body, or of a Navigator.
+    RenderObject? pageBox;
+    // Whether the parent of the element being walked is the page body or only wraps it.
+    var isBodyPath = false;
     var visitedCount = 0;
 
     void walk(Element element) {
@@ -258,22 +320,52 @@ final class RetrecUxHitInspectorService {
       if (widget is Visibility && !widget.visible && widget.maintainSize) return;
       if (widget is SliverVisibility && !widget.visible && widget.maintainSize) return;
       if (element is RenderObjectElement && RetrecOverlayTheaterUtils.isZeroOpacity(element.renderObject)) return;
+      final isPage = _isPage(widget);
+      final outerPageBody = pageBody;
+      final outerPageBox = pageBox;
+      if (isPage) {
+        hasPage = true;
+        pageBody = _pageBody(widget);
+        pageBox = pageBody == null ? ro : null;
+        isBodyPath = false;
+      }
+      var isPageTapCandidate = false;
       if (widget is GestureDetector) {
-        final hasPrimaryTap =
-            widget.onTap != null || widget.onTapUp != null || widget.onTapDown != null || widget.onDoubleTap != null;
-        if (hasPrimaryTap) {
-          final allowed = widget.supportedDevices == null || widget.supportedDevices!.contains(deviceKind);
-          if (allowed) {
-            hasAccepted = true;
-            return;
+        if (_hasPrimaryTap(widget)) {
+          if (_accepts(widget, deviceKind)) {
+            isPageTapCandidate = widget.onTapUp == null && widget.onTapDown == null && widget.onDoubleTap == null;
+            if (!isPageTapCandidate) {
+              hasAccepted = true;
+              return;
+            }
           } else {
             hasRejectedDevice = true;
           }
         }
       }
+      final hadPage = hasPage;
+      final wasBodyPath = isBodyPath;
+      if (identical(widget, pageBody)) pageBox = ro;
+      final isInBodyPath = isBodyPath || identical(widget, pageBody);
+      final isBody = isInBodyPath && widget is GestureDetector;
+      if (isPageTapCandidate) hasPage = false;
+      // A constant body can be the same object as a widget elsewhere on the page.
+      if (isInBodyPath) pageBody = null;
+      isBodyPath = isInBodyPath && !isBody && _wrapsWholeBody(element);
       element.visitChildren(walk);
+      isBodyPath = false;
       if (portals != null && portalContent != null && element is RenderObjectElement) {
         portalContent.visit(element, portals, walk);
+      }
+      isBodyPath = wasBodyPath;
+      if (isPage) {
+        pageBody = outerPageBody;
+        pageBox = outerPageBox;
+      }
+      if (isPageTapCandidate) {
+        final hasContent = widget is GestureDetector && widget.child != null;
+        if (!hasPage && !isBody && !(hasContent && _coversPage(ro, pageBox))) hasAccepted = true;
+        hasPage = hasPage || hadPage;
       }
     }
 
@@ -282,6 +374,170 @@ final class RetrecUxHitInspectorService {
     if (hasRejectedDevice) return _GestureDetectorMatch.rejectedDevice;
     return _GestureDetectorMatch.none;
   }
+
+  /// O(depth) walk pruned to [hitPathRenderObjects], like the gesture walk, for a press no control or detector answers:
+  /// whether it lands in a `CupertinoListTile`, which does not tell the semantics tree what it is, and whether anything
+  /// around it may still take taps, such as the `GestureDetector` of a page that closes the keyboard. The `Listener` of
+  /// a `RawGestureDetector` only feeds its recognizers, and one around the page watches every press.
+  ({bool isInListTile, bool takesTaps}) _inspectInertTarget(
+    Element root,
+    Set<RenderObject> hitPathRenderObjects,
+    Set<RenderObject>? portals,
+    RetrecUxPortalContent? portalContent,
+  ) {
+    var isInListTile = false;
+    var hasTapDetector = false;
+    var hasListener = false;
+    // Whether the next Listener is the one that a RawGestureDetector builds.
+    var isDetectorListener = false;
+    var visitedCount = 0;
+
+    void walk(Element element) {
+      if (visitedCount >= maxTreeNodes) return;
+      final ro = element.renderObject;
+      if (ro == null || !hitPathRenderObjects.contains(ro)) return;
+      visitedCount++;
+      final widget = element.widget;
+      // A Navigator listens above its Overlay, which holds every page, dialog and sheet.
+      if (widget is Overlay || _isPage(widget)) hasListener = false;
+      switch (widget) {
+        case cupertino_ui.CupertinoListTile() || flutter_cupertino.CupertinoListTile():
+          isInListTile = true;
+        case GestureDetector():
+          if (_hasPrimaryTap(widget)) hasTapDetector = true;
+        case RawGestureDetector(:final gestures):
+          if (!gestures.keys.every(_nonTapRecognizers.contains)) hasTapDetector = true;
+          isDetectorListener = true;
+        case Listener(:final onPointerDown, :final onPointerUp):
+          if (!isDetectorListener && (onPointerDown != null || onPointerUp != null)) hasListener = true;
+          isDetectorListener = false;
+        default:
+      }
+      element.visitChildren(walk);
+      if (widget is RawGestureDetector) isDetectorListener = false;
+      if (portals != null && portalContent != null && element is RenderObjectElement) {
+        portalContent.visit(element, portals, walk);
+      }
+    }
+
+    if (root.mounted) walk(root);
+    // A walk that ran out of budget did not see everything.
+    return (isInListTile: isInListTile, takesTaps: hasTapDetector || hasListener || visitedCount >= maxTreeNodes);
+  }
+
+  static const Set<Type> _nonTapRecognizers = <Type>{
+    HorizontalDragGestureRecognizer,
+    LongPressGestureRecognizer,
+    PanGestureRecognizer,
+    ScaleGestureRecognizer,
+    VerticalDragGestureRecognizer,
+  };
+
+  /// O(depth) check pruned to [hitPathRenderObjects], like the gesture walk: whether the press lands in a stock control
+  /// that is disabled without saying so in its semantics, and in nothing inside it that takes taps of [deviceKind].
+  bool _isInDisabledControl(
+    Element root,
+    Set<RenderObject> hitPathRenderObjects,
+    PointerDeviceKind deviceKind,
+    Set<RenderObject>? portals,
+    RetrecUxPortalContent? portalContent,
+  ) {
+    if (!root.mounted) return false;
+    var isDisabled = false;
+    // A closed DropdownButton shows its selected item, also a disabled one, and still opens its menu.
+    var isInDropdownButton = false;
+    var visitedCount = 0;
+
+    void walk(Element element) {
+      if (visitedCount >= maxTreeNodes) return;
+      final ro = element.renderObject;
+      if (ro == null || !hitPathRenderObjects.contains(ro)) return;
+      visitedCount++;
+      final widget = element.widget;
+      final isEnabled = isInDropdownButton ? null : _isSilentControlEnabled(widget);
+      final wasInDropdownButton = isInDropdownButton;
+      if (widget is material_ui.DropdownButton || widget is flutter_material.DropdownButton) isInDropdownButton = true;
+      if (isEnabled != null) {
+        isDisabled = !isEnabled;
+      } else if (isDisabled) {
+        final takesTap = switch (widget) {
+          GestureDetector() => _hasPrimaryTap(widget) && _accepts(widget, deviceKind),
+          // A text field has no GestureDetector.
+          Semantics(:final properties) => properties.enabled != false && properties.onTap != null,
+          _ => false,
+        };
+        if (takesTap) isDisabled = false;
+      }
+      element.visitChildren(walk);
+      if (portals != null && portalContent != null && element is RenderObjectElement) {
+        portalContent.visit(element, portals, walk);
+      }
+      isInDropdownButton = wasInDropdownButton;
+    }
+
+    walk(root);
+    return isDisabled;
+  }
+
+  static bool _hasPrimaryTap(GestureDetector widget) =>
+      widget.onTap != null || widget.onTapUp != null || widget.onTapDown != null || widget.onDoubleTap != null;
+
+  static bool _accepts(GestureDetector widget, PointerDeviceKind deviceKind) =>
+      widget.supportedDevices?.contains(deviceKind) ?? true;
+
+  /// Whether a stock control that sets no `Semantics(enabled: false)` while disabled is enabled; `null` for any other
+  /// widget. A `DropdownButtonFormField` builds a `DropdownButton`.
+  static bool? _isSilentControlEnabled(Widget widget) => switch (widget) {
+    cupertino_ui.CupertinoButton(:final enabled) || flutter_cupertino.CupertinoButton(:final enabled) => enabled,
+    cupertino_ui.CupertinoDialogAction(:final onPressed) ||
+    flutter_cupertino.CupertinoDialogAction(:final onPressed) => onPressed != null,
+    material_ui.DropdownMenu(:final enabled) || flutter_material.DropdownMenu(:final enabled) => enabled,
+    material_ui.DropdownMenuItem(:final enabled) || flutter_material.DropdownMenuItem(:final enabled) => enabled,
+    material_ui.NavigationDrawerDestination(:final enabled) ||
+    flutter_material.NavigationDrawerDestination(:final enabled) => enabled,
+    material_ui.DropdownButton(:final items) => (items?.isNotEmpty ?? false) && _hasOnChanged(widget),
+    flutter_material.DropdownButton(:final items) => (items?.isNotEmpty ?? false) && _hasOnChanged(widget),
+    _ => null,
+  };
+
+  /// Read dynamically: `onChanged` of a `DropdownButton<int>` read as one of a `DropdownButton<dynamic>` throws.
+  static bool _hasOnChanged(dynamic dropdownButton) => dropdownButton.onChanged != null;
+
+  static bool _isPage(Widget widget) =>
+      widget is Navigator ||
+      widget is material_ui.Scaffold ||
+      widget is flutter_material.Scaffold ||
+      widget is cupertino_ui.CupertinoPageScaffold ||
+      widget is flutter_cupertino.CupertinoPageScaffold;
+
+  static Widget? _pageBody(Widget page) => switch (page) {
+    material_ui.Scaffold(:final body) || flutter_material.Scaffold(:final body) => body,
+    cupertino_ui.CupertinoPageScaffold(:final child) || flutter_cupertino.CupertinoPageScaffold(:final child) => child,
+    _ => null,
+  };
+
+  /// Whether the child of [element], which is or wraps the body of a page, is still the whole body: [element] draws
+  /// nothing itself (such as a `StatelessWidget`, `Builder` or `Form`) or only adds space or a color. The child of a
+  /// `Center` or `Column`, or of a box or decoration with a size of its own, can be a card.
+  static bool _wrapsWholeBody(Element element) =>
+      element is ComponentElement ||
+      switch (element.widget) {
+        Padding() || ColoredBox() || Semantics() || LayoutBuilder() => true,
+        SizedBox() || ConstrainedBox() || DecoratedBox() => _fillsParent(element.renderObject),
+        _ => false,
+      };
+
+  /// Whether [box] is at least as large as [page], the body of a page that fills its place, whatever is between them: a
+  /// `RetrecHide`, a tab view, a `Stack` or a scroll view, for example.
+  static bool _coversPage(RenderObject box, RenderObject? page) =>
+      box is RenderBox &&
+      page is RenderBox &&
+      box.hasSize &&
+      _fillsParent(page) &&
+      box.size.width >= page.size.width &&
+      box.size.height >= page.size.height;
+
+  static bool _fillsParent(RenderObject? box) => box is RenderBox && box.hasSize && box.size == box.constraints.biggest;
 
   /// O(depth) check pruned to [hitPathRenderObjects] to reject controls inside `Visibility.maintain(visible: false)`
   /// or `SliverVisibility(visible: false, maintainSize: true)` (which remain hit-testable while suppressing paint).

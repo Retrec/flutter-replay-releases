@@ -1,3 +1,56 @@
+## 1.0.6
+
+* Requires Retrec Android SDK 1.0.6, which the plugin pins; all native Retrec modules must resolve to the same version.
+* An uncaught Dart error with the same type, library, handler and stack is recorded at most once every 5 seconds, so an
+  error in every frame no longer fills the recording. `skippedRepeats` in its state counts those left out. The app's own
+  error handlers still get every error.
+* A tap on blank space or plain content no longer counts as `DeadTap` or `RageTap` because of a `GestureDetector` with
+  only `onTap` around a `Navigator`, `Scaffold` or `CupertinoPageScaffold`, such as one that closes the keyboard, or
+  because of one that is the whole `body` of a `Scaffold`, also in a widget of the app, a `Form`, `SafeArea`, `Padding`,
+  builder, decorated `Container` or a scroll view that it fills. One around a part of the page still counts, and so does what looks tappable inside.
+* An image is no longer dropped, or covered with extra black, because a hide changed or moved while its pixels were read:
+  it shows one finished frame, in which hidden content is already black. Scrolling `RetrecHide` rows, also below a
+  frosted bar, no longer freezes the replay. The exception is live video and camera content, which can be newer than the
+  frame: a hide that turns on over it still drops the image. Hide the whole video widget; a separate `RetrecHide` that
+  moves across a video can lag behind it.
+* A dropped capture is taken again after 200 ms until one succeeds, and captures take at most 25% of one core and 7.5% of
+  all cores, as in the Android SDK. `Retrec.captureStats` no longer reports `privacyRetries`, `pendingWalks`,
+  `avgPendingWalkMs` and `maxPendingWalkMs`.
+* New `RetrecHide(hideWhen:)`: with `RetrecHideWhen.onOtherHiddenUnderneath(additionalRadius:)`, a blur or glass widget
+  is black only while other hidden content is below it or within that radius. Glass with its own `Layer` class, which
+  stopped UI captures, can be recorded this way.
+* Taps are inspected up to 2,048 widget-tree elements instead of 512.
+* `RetrecApiRequestBuilder` takes `redactedJsonFields`: the values of these JSON fields are recorded as `<redacted>`.
+* The options of a custom dropdown that follows a hidden field (`CompositedTransformFollower` in an `OverlayEntry`) stay
+  hidden when the field leaves the screen before them. They were recorded in clear until the app removed them.
+* An image is dropped when its live video or camera moves into a `RetrecHide`, or into an `OverlayPortal` below one,
+  before its pixels are read, and when such a portal opens over it.
+* `redactedJsonFields` also applies to JSON sent with a form content type.
+* Fewer false UX reports: no `DisabledTap` or `RageTap` for an enabled control inside a disabled one, such as the delete
+  icon of a disabled `InputChip`; no `DeadTap` for a press on something drawn above the `RetrecRoot`; and no
+  `StateLostOnRotation` when the rotated layout adds an empty field above a filled one, or for a visit to the screen more
+  than 5 seconds later.
+* A tap on a disabled `CupertinoButton`, `DropdownButton`, `DropdownButtonFormField`, `DropdownMenu`,
+  `CupertinoDialogAction`, `NavigationDrawerDestination` or `DropdownMenuItem` is reported as `DisabledTap`. It was a
+  `DeadTap`, or nothing while the screen animated, and `RetrecIgnoreUxIssues` with `disabledTap` did not cover it.
+* A tap on a `ListTile` or `Chip` without a callback is also a `DeadTap` inside a scrolling list, where the frame that
+  the list itself draws counted as the response. So is one on a `CupertinoListTile` without a callback.
+* One adaptive `CircularProgressIndicator` in iOS style is one `LongSpinner` instead of two.
+* An app whose `FlutterError.onError` records the error with a state that cannot be encoded, such as the exception
+  itself, no longer freezes: the SDK handed that failure to the same handler without end.
+* Comparing two equal `RetrecJsonState`s, which the SDK does every 100 ms for a provider that returns a new one each
+  time, is about 10 to 20 times faster.
+* UI captures no longer stay off after a restricted page is gone, when several pages replace it at once and an instant
+  page covers them.
+* A capture of a screen without private content no longer walks the whole render tree for a `CompositedTransformFollower`
+  whose target is gone.
+* README: `FLAG_SECURE` and `SensitiveContent` do not hide anything from UI captures.
+* The backend can no longer turn UI captures off: `RetrecRecordingConfiguration.uiCapturingEnabled` alone decides whether
+  a recording has them. The backend still sets their rate.
+* `RetrecApiRequestBuilder` leaves out a form body with a login across fields and a malformed `%` escape, instead of
+  throwing.
+* README: how to hide content in an `OpenContainer`, and how to use `RetrecHide` with a loading skeleton.
+
 ## 1.0.3
 
 * **Changed:** the packages are now `retrec_replay`, `retrec_replay_http`, `retrec_replay_dio` and `retrec_replay_lint`

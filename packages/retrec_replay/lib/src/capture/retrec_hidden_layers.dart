@@ -10,7 +10,6 @@ import 'package:flutter/widgets.dart';
 import 'package:material_ui/material_ui.dart' as material_ui show SearchAnchor, SearchController, TextMagnifier;
 
 import 'retrec_hide.dart';
-import 'retrec_mask_history.dart';
 import 'retrec_root.dart';
 
 /// The masks of a frame: each hidden layer with its mask rectangle in the layer's coordinates. [wide] are the layers
@@ -18,22 +17,26 @@ import 'retrec_root.dart';
 class RetrecHiddenLayers {
   final Map<Layer, Rect> masks = <Layer, Rect>{};
   final Set<Layer> wide = <Layer>{};
-  // The boundary of each wide mask but the root's, which a pending capture follows when it moves.
-  Map<ContainerLayer, RenderObject>? wideBoundaries;
+
+  /// The layers of the hides that apply only while other hidden content is within reach
+  /// ([resolveBlackConditionals]), outside [masks].
+  Map<ContainerLayer, RenderRetrecHide>? conditionals;
   // Includes unpainted followers whose portals can still paint independently.
   late final maskedFollowers = <RenderFollowerLayer>{};
 
   /// Whether an attached hide's content can be in the picture of a custom parent that painted it itself instead of with
   /// `PaintingContext.paintChild` ([CaptureMask.masksParentPicture]). No mask covers such a copy, so the masker rejects
-  /// the frame before it draws anything, whatever else is masked, and a capture pending meanwhile is discarded.
+  /// the frame before it draws anything, whatever else is masked.
   bool isHidePaintedDirectly = false;
+
+  /// Whether a masked hide was detached after paint, so its layer stays in the scene until its parent repaints. The
+  /// root is masked whole meanwhile, and the capture is dropped for a fresh one after that repaint.
+  bool isDetachedHidePainted = false;
 
   /// The layers painted by the [RenderFollowerLayer]s that the walk found and checked. While anything is private, the
   /// masker rejects any other follower layer (one a custom render object pushed itself): the walk cannot tell whether
   /// it follows a private leader, nor what its subtree shows elsewhere, also inside a hidden unlinked follower or a
-  /// [wide] mask other than the root's. A root below one is masked whole, and a frame that holds one where the masker
-  /// would reject it while a capture is pending discards it ([resolvePendingPolicy]). Null once the walk found nothing
-  /// private. The first time, the old layer of a stock follower ([isStaleFollower]) discards the frame instead.
+  /// [wide] mask other than the root's. A root below one is masked whole. Null once the walk found nothing private. The first time, the old layer of a stock follower ([isStaleFollower]) discards the frame instead.
   Set<FollowerLayer>? trackedFollowers = <FollowerLayer>{};
 
   /// The attached followers of the exact type [RenderFollowerLayer] that have no painted layer, by link. Null while
@@ -52,8 +55,8 @@ class RetrecHiddenLayers {
 
   /// Asks each unpainted follower of [layer]'s link to repaint, which replaces or removes the layers of its repaint
   /// boundary, once until the walk sees it painted ([isStaleFollower]): a layer that stays, also a new one that a
-  /// custom render object pushes in each paint, is rejected like any other. The discard asks for the frame: its privacy
-  /// retry, or the next due capture, whose frame repaints the follower before the capture.
+  /// custom render object pushes in each paint, is rejected like any other. The retry of the dropped capture asks
+  /// for the frame, which repaints the follower before that capture.
   void repaintStaleFollower(FollowerLayer layer) {
     for (final follower in unpaintedFollowers![layer.link]!) {
       _isRepaintRequested[follower] = true;
@@ -73,11 +76,15 @@ final Expando<bool> _isRepaintRequested = Expando<bool>();
 ///
 /// Everything a hidden [RetrecHide] shows in the Overlay through an `OverlayPortal` is masked at its nearest repaint
 /// boundary too; the selection handles, toolbar and magnifier of masked text are left out or masked.
-RetrecHiddenLayers collectHiddenLayers(RenderRetrecRoot root, {RetrecMaskHistory? history}) {
+RetrecHiddenLayers collectHiddenLayers(RenderRetrecRoot root) {
   final hidden = RetrecHiddenLayers();
   var isAnyHidden = false;
   for (final hide in attachedCaptureHides) {
-    if (!hide.masksCapture) continue;
+    if (!hide.masksCapture) {
+      final layer = hide.conditionalRadius == null ? null : hide.captureLayer;
+      if (layer != null) (hidden.conditionals ??= {})[layer] = hide;
+      continue;
+    }
     isAnyHidden = true;
     if (hide.masksParentPicture) hidden.isHidePaintedDirectly = true;
     final layer = hide.captureLayer;
@@ -85,12 +92,11 @@ RetrecHiddenLayers collectHiddenLayers(RenderRetrecRoot root, {RetrecMaskHistory
   }
   final rootLayer = root.captureLayer;
   if (rootLayer != null && _isInHiddenHide(root)) hidden.masks[rootLayer] = root.paintBounds;
-  _collectElementMasks(root, hidden, isAnyHidden: isAnyHidden, history: history);
+  _collectElementMasks(root, hidden, isAnyHidden: isAnyHidden);
   // A masked hide detached after paint is out of the registry, but its layer stays in the scene until its parent
-  // repaints, and the portals and followers of its subtree are no longer found. The whole root is masked, and a
-  // capture starting or pending meanwhile is discarded for a fresh one after that repaint.
+  // repaints, and the portals and followers of its subtree are no longer found. The whole root is masked.
   if (hasDetachedHiddenLayers) {
-    history?.discard();
+    hidden.isDetachedHidePainted = true;
     if (rootLayer != null && !hidden.masks.containsKey(rootLayer)) {
       hidden.masks[rootLayer] = root.paintBounds;
       hidden.wide.add(rootLayer);
@@ -108,71 +114,61 @@ RetrecHiddenLayers collectHiddenLayers(RenderRetrecRoot root, {RetrecMaskHistory
       break;
     }
   }
-  if (history != null) {
-    for (final layer in hidden.wide) {
-      history.watchProtected(layer);
-    }
-  }
   return hidden;
 }
 
-/// The policy of a frame produced while a capture is pending, for [RetrecMaskHistory.checkDerivedPolicy]. The element
-/// walk registers what [history] compares, but never sees a follower layer that a custom render object pushed itself.
-/// Such a layer can start following a private leader without any change of a hide or of the geometry, so while
-/// anything is private, one that the masker would reject now discards the capture, also if a later frame removes it
-/// again. The capture's own scene already checked its first frame, and a discarded history checks no further frame.
-/// The old layer of a stock follower ([RetrecHiddenLayers.isStaleFollower]) discards it too, and its follower is asked
-/// to repaint, so the retry finds a layer it checks. So does a hide painted directly by its parent
-/// ([RetrecHiddenLayers.isHidePaintedDirectly]), whatever is masked: the retry is rejected.
-/// The same walk, also while nothing is private, collects the platform-view layers that the masker would draw, which
-/// no wide mask follows: [history] locates them by view id ([RetrecMaskHistory.locatePlatformViews]).
-void resolvePendingPolicy(RenderRetrecRoot root, RetrecMaskHistory history) {
-  final hidden = collectHiddenLayers(root, history: history);
-  if (hidden.isHidePaintedDirectly) return history.discard();
-  final rootLayer = root.captureLayer;
-  // A root masked whole shows nothing of its subtree, as in the masker.
-  if (rootLayer == null || hidden.masks.containsKey(rootLayer)) return;
-  final views = <PlatformViewLayer>[];
-  final untracked = firstUntrackedFollower(rootLayer, hidden.masks, hidden.wide, hidden.trackedFollowers, views: views);
-  if (untracked != null) {
-    if (hidden.isStaleFollower(untracked)) hidden.repaintStaleFollower(untracked);
-    history.discard();
-  } else {
-    history.locatePlatformViews(rootLayer, views);
+/// The layers that the masker can replay, by exact type, besides an [AnnotatedRegionLayer] of any value type.
+const _replayedLayers = <Type>{
+  PictureLayer,
+  OffsetLayer,
+  TransformLayer,
+  OpacityLayer,
+  ClipRectLayer,
+  ClipRRectLayer,
+  ClipRSuperellipseLayer,
+  ClipPathLayer,
+  ColorFilterLayer,
+  ImageFilterLayer,
+  ShaderMaskLayer,
+  BackdropFilterLayer,
+  LeaderLayer,
+  FollowerLayer,
+  TextureLayer,
+  PlatformViewLayer,
+  PerformanceOverlayLayer,
+  ContainerLayer,
+};
+
+bool isReplayedContainer(ContainerLayer layer) =>
+    _replayedLayers.contains(layer.runtimeType) || layer is AnnotatedRegionLayer;
+
+/// Whether the masker knows the type of every layer inside [layer]. It draws those in [masks] without replaying them.
+bool isReplayable(ContainerLayer layer, Map<Layer, Rect> masks) {
+  for (Layer? child = layer.firstChild; child != null; child = child.nextSibling) {
+    if (masks.containsKey(child)) continue;
+    if (!_replayedLayers.contains(child.runtimeType) && child is! AnnotatedRegionLayer) return false;
+    if (child is ContainerLayer && !isReplayable(child, masks)) return false;
   }
+  return true;
 }
 
-/// The first follower layer outside [tracked] that is [layer] or below it, if any (null while nothing is private: then
-/// none is). Only the subtrees of masks that are not [wide] are skipped: explicit hides and known followers, whose
+/// The first follower layer outside [tracked] that is [layer] or below it, if any. Only the subtrees of masks that are not [wide] are skipped: explicit hides and known followers, whose
 /// portals the walk masks itself. A wide mask can cover a boundary only for what a sibling shows in it, so a follower
 /// layer below it is checked. The subtree of a hidden unlinked follower is checked as well: the engine composites none
 /// of it. In both, what a follower layer carries can still paint elsewhere (an `OverlayPortal` child in the root
-/// Overlay), so the masker rejects it there too. [views] collects the platform-view layers the masker draws: none
-/// below a mask or a hidden unlinked follower.
+/// Overlay), so the masker rejects it there too.
 FollowerLayer? firstUntrackedFollower(
   Layer layer,
   Map<Layer, Rect> masks,
   Set<Layer> wide,
-  Set<FollowerLayer>? tracked, {
-  List<PlatformViewLayer>? views,
-}) {
-  var drawn = views;
-  if (masks.containsKey(layer)) {
-    if (tracked == null || !wide.contains(layer)) return null;
-    drawn = null;
-  }
-  if (layer is FollowerLayer) {
-    // A subclass is never tracked; the masker rejects it as an unknown layer.
-    if (tracked != null && !tracked.contains(layer)) return layer;
-    if (layer.link.leader == null && !(layer.showWhenUnlinked ?? false)) {
-      if (tracked == null) return null;
-      drawn = null;
-    }
-  }
-  if (layer is PlatformViewLayer) drawn?.add(layer);
+  Set<FollowerLayer> tracked,
+) {
+  if (masks.containsKey(layer) && !wide.contains(layer)) return null;
+  // A subclass is never tracked; the masker rejects it as an unknown layer.
+  if (layer is FollowerLayer && !tracked.contains(layer)) return layer;
   if (layer is! ContainerLayer) return null;
   for (Layer? child = layer.firstChild; child != null; child = child.nextSibling) {
-    final untracked = firstUntrackedFollower(child, masks, wide, tracked, views: drawn);
+    final untracked = firstUntrackedFollower(child, masks, wide, tracked);
     if (untracked != null) return untracked;
   }
   return null;
@@ -205,7 +201,8 @@ bool _isInHiddenHide(RenderObject object) {
 /// positions that reveal the text's length. Their follower layers are left out of the capture (an empty mask): a black
 /// box at their position would still reveal it. This covers every [RenderFollowerLayer] (each follower Flutter builds)
 /// whose leader layer lies in a masked layer (the handle leaders are painted by the text itself), the toolbar of an
-/// `EditableText` below a hidden [RetrecHide], and the toolbar of a [SelectableRegion] that contains or lies below a
+/// `EditableText` below a hidden [RetrecHide], every follower whose target left the tree while anything was hidden or
+/// together with a hide ([_orphanedLinks]), and the toolbar of a [SelectableRegion] that contains or lies below a
 /// hidden [RetrecHide], whatever it selects now: its toolbar target is the first leader built below it. What such a
 /// toolbar shows through an `OverlayPortal` is masked at its nearest repaint boundary. A follower layer without a
 /// [RenderFollowerLayer] is left to the masker ([RetrecHiddenLayers.trackedFollowers]).
@@ -225,18 +222,11 @@ bool _isInHiddenHide(RenderObject object) {
 /// `CupertinoTextField` uses without its own, each of `material_ui` or `cupertino_ui` and of the library bundled with
 /// Flutter (distinct types and instances). Any other configuration can build anything into the root Overlay, so that
 /// Overlay's nearest repaint boundary is masked while a field or region with that configuration is hidden.
-void _collectElementMasks(
-  RenderRetrecRoot root,
-  RetrecHiddenLayers hidden, {
-  required bool isAnyHidden,
-  required RetrecMaskHistory? history,
-}) {
+void _collectElementMasks(RenderRetrecRoot root, RetrecHiddenLayers hidden, {required bool isAnyHidden}) {
   final rootElement = WidgetsBinding.instance.rootElement;
   if (rootElement == null) return;
   final maskedLinks = <LayerLink>{};
   final followers = <(RenderFollowerLayer, FollowerLayer?)>[];
-  // Targets below a follower, watched only if that follower can become private.
-  final followedTargets = <RenderLeaderLayer>[];
   // Render objects no element built, whether they are hidden, else the followers around them.
   final rawSubtrees = <(RenderObject, bool, List<RenderFollowerLayer>?)>[];
   // Below a hidden hide or a follower: the render objects that elements attached to the render object of their nearest
@@ -345,15 +335,6 @@ void _collectElementMasks(
     final outerCupertinoEditableKey = cupertinoEditableKey;
     final wasInHiddenHide = isInHiddenHide;
     final widget = element.widget;
-    // A reparented editor or portal may have been public in the pending image.
-    // Track the element itself, without retaining or comparing the app's key value.
-    if (history != null && (isInHiddenHide || enclosingFollowers.isNotEmpty) && widget.key is GlobalKey) {
-      if (isInHiddenHide) {
-        history.watchProtected(element);
-      } else {
-        whenMasked(() => history.watchProtected(element));
-      }
-    }
     if (widget is RawMagnifier) {
       magnifiers.add(element);
     } else if (widget is Navigator) {
@@ -422,10 +403,8 @@ void _collectElementMasks(
         // Its followers can still paint independently, including through another portal.
         if (isInHiddenHide) {
           maskedLinks.add(renderObject.link);
-          history?.watchHiddenTarget(renderObject);
         } else if (enclosingFollowers.isNotEmpty) {
           whenMasked(() => maskedLinks.add(renderObject.link));
-          followedTargets.add(renderObject);
         }
         region?.toolbarLink ??= renderObject.link;
       } else if (renderObject is RenderRetrecHide && renderObject.masksCapture) {
@@ -505,10 +484,8 @@ void _collectElementMasks(
     } else if (object is RenderLeaderLayer) {
       if (isHidden) {
         maskedLinks.add(object.link);
-        history?.watchHiddenTarget(object);
       } else if (enclosing != null) {
         whenMasked(() => maskedLinks.add(object.link), descendants: enclosing);
-        followedTargets.add(object);
       }
     }
     object.visitChildren((child) => visitRaw(child, isInHidden, enclosing));
@@ -563,19 +540,22 @@ void _collectElementMasks(
     _isRemembered[owner] = true;
     maskedLinks.addAll(ownerLinks[owner]!);
   }
+  // Whether anything was private in this capture or the one before.
+  final isRecentlyPrivate = isHideRemoved || isAnyHidden || _hadRememberedOwners || rememberedOwners.isNotEmpty;
   // Kept until no RawMagnifier is left: Flutter's magnifier outlives its owner while it animates out.
-  _isMagnifierLatched =
-      (_isMagnifierLatched || isHideRemoved || isAnyHidden || _hadRememberedOwners || rememberedOwners.isNotEmpty) &&
-      magnifiers.isNotEmpty;
+  _isMagnifierLatched = (_isMagnifierLatched || isRecentlyPrivate) && magnifiers.isNotEmpty;
   _hadRememberedOwners = rememberedOwners.isNotEmpty;
+  for (final link in _orphanedLinks(followers, isRecentlyPrivate: isRecentlyPrivate)) {
+    _isHiddenOrphan[link] = true;
+    maskedLinks.add(link);
+  }
   if (_isMagnifierLatched) {
     for (final magnifier in magnifiers) {
       final overlay = magnifier.findAncestorStateOfType<OverlayState>()?.context.findRenderObject();
       _hideNearestBoundary(overlay ?? magnifier.findRenderObject(), root, hidden);
     }
   }
-  // With nothing private, no follower can be masked, whatever pushed its layer, and a link change cannot expose
-  // anything in a pending image. A hide that is enabled or attached later changes the mask revision instead.
+  // With nothing private, no follower can be masked, whatever pushed its layer.
   final isAnyPrivate =
       isAnyHidden || hasHiddenHide || _isMagnifierLatched || maskedLinks.isNotEmpty || hidden.masks.isNotEmpty;
   if (!isAnyPrivate) {
@@ -589,23 +569,8 @@ void _collectElementMasks(
             <RenderFollowerLayer>[])
         .add(follower);
   }
-  if (history != null) {
-    for (final (follower, layer) in followers) {
-      history.watchFollower(follower, layer);
-    }
-    for (final target in followedTargets) {
-      history.watchHiddenTarget(target);
-    }
-  }
   if (followers.isNotEmpty) {
     _hideFollowers(followers, maskedLinks, onMasked, hidden);
-    if (history != null && hidden.maskedFollowers.isNotEmpty) {
-      for (final (follower, layer) in followers) {
-        if (!hidden.maskedFollowers.contains(follower)) continue;
-        history.watchProtected(follower);
-        if (layer != null) history.omitFollower(layer);
-      }
-    }
   }
 }
 
@@ -790,6 +755,9 @@ final Expando<bool> _isHiddenAnchor = Expando<bool>();
 /// [hiddenHideRemovals] seen by the last capture of each root.
 final Expando<int> _seenHiddenRemovals = Expando<int>();
 
+/// The links whose target left the tree while something was hidden, or together with its hide.
+final Expando<bool> _isHiddenOrphan = Expando<bool>();
+
 /// A [RawMagnifier] (Flutter's own magnifiers) masked while an enabled hide or a remembered owner existed, in this
 /// capture or the one before, stays masked until a capture finds none: it animates out after its owner is gone. Like
 /// the magnifier and its Overlay, this does not depend on the capture root.
@@ -804,6 +772,30 @@ class _Region {
   LayerLink? toolbarLink;
   List<RenderFollowerLayer>? followers;
   bool isMasked = false;
+}
+
+/// The links of [followers] that had a target which is in no render tree any more. Nothing tells whether it was hidden,
+/// and a follower can outlive it: Flutter shows an `OverlayEntry` that its field removes in `dispose` for one more
+/// frame, and a popup may fade out. A link that never had a target has no [LayerLink.leaderSize]. Without
+/// [isRecentlyPrivate] only links already in [_isHiddenOrphan] count, so a public screen does not pay for the walk.
+Set<LayerLink> _orphanedLinks(
+  List<(RenderFollowerLayer, FollowerLayer?)> followers, {
+  required bool isRecentlyPrivate,
+}) {
+  final links = <LayerLink>{
+    for (final (follower, layer) in followers)
+      for (final link in [follower.link, ?layer?.link])
+        if (link.leader == null && link.leaderSize != null && (isRecentlyPrivate || (_isHiddenOrphan[link] ?? false)))
+          link,
+  };
+  void visit(RenderObject object) {
+    if (links.isEmpty) return;
+    if (object is RenderLeaderLayer) links.remove(object.link);
+    object.visitChildren(visit);
+  }
+
+  if (links.isNotEmpty) RendererBinding.instance.renderViews.forEach(visit);
+  return links;
 }
 
 /// Gives an empty mask to every follower of [maskedLinks] or of a leader inside a masked layer, and masks what such a
@@ -887,7 +879,7 @@ Layer? _onlyChild(ContainerLayer layer) {
 /// Masks the nearest repaint-boundary layer from [start] upwards (nothing before its first paint). A wide boundary
 /// whose layer is detached (a covered route the Overlay does not paint) is in no scene, so it is not registered and
 /// does not make the frame private. The layer decides, not the render object: a removed render object's layer can
-/// still be composited. Once that layer is attached again, a pending capture sees a new wide mask and is discarded.
+/// still be composited.
 void _hideNearestBoundary(RenderObject? start, RenderRetrecRoot root, RetrecHiddenLayers hidden) {
   RenderObject? current = start;
   while (current != null && !current.isRepaintBoundary) {
@@ -902,7 +894,6 @@ void _hideNearestBoundary(RenderObject? start, RenderRetrecRoot root, RetrecHidd
   hidden.masks[layer] = boundaryMaskRect(boundary);
   if (isHiddenByApp) return;
   hidden.wide.add(layer);
-  if (!identical(boundary, root)) (hidden.wideBoundaries ??= <ContainerLayer, RenderObject>{})[layer] = boundary;
 }
 
 /// Whether [snapshot] provably painted its child live in the last frame, judged from the layer tree rather than from
@@ -925,3 +916,9 @@ bool _isChildPaintedLive(RenderObject snapshot) {
   snapshot.visitChildren(visit);
   return isAnyAttached;
 }
+
+/// The layer [follower] last painted, which can still show another link than its render object, or null before its
+/// first paint and after a detach. Flutter exposes it only through the protected [RenderObject.layer]: `debugLayer`
+/// is unavailable in release builds, where the capture runs.
+// ignore: invalid_use_of_protected_member
+FollowerLayer? paintedFollowerLayer(RenderFollowerLayer follower) => follower.layer;

@@ -17,7 +17,7 @@ dependencies:
     git:
       url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay
-      ref: v1.0.3
+      ref: v1.0.6
 ```
 
 ```dart
@@ -59,7 +59,7 @@ add-to-app) adds the same `maven { ... }` line there; the plugin declares no rep
 The packages need Flutter 3.47.0 or later (Dart 3.13). `retrec_replay` depends on `material_ui` and `cupertino_ui`:
 hiding and UX detection recognize their widgets as well as those of the Material and Cupertino libraries bundled with
 Flutter, so screens can use either or both. `minSdk` must be 26 or higher and `compileSdk` 36 or higher
-(Flutter's default). This release requires Retrec Android SDK 1.0.3: its plugin pins that version, and all native Retrec modules must resolve to it.
+(Flutter's default). This release requires Retrec Android SDK 1.0.6: its plugin pins that version, and all native Retrec modules must resolve to it.
 
 Retrec supports Android release builds with Flutter's `--obfuscate` and `--split-debug-info` and with R8, using the
 bundled consumer rules; recorded diagnostic type names and Dart stack traces may be obfuscated, so keep the matching
@@ -86,25 +86,28 @@ call that needs native initialisation (listed below) and before any screen (`Ret
 with an exception (an invalid argument, for example), crashes the app; `debugStats` and `init` itself need no earlier
 initialisation, and state providers (`Retrec.provideState`, `RetrecStateScope`) only register in Dart until a recording
 starts. The plugin must stay registered with an engine for as long as the engine runs. Keep one `RetrecNavigatorObserver`
-per Navigator for the Navigator's lifetime (a field, not created in `build`), and call its `dispose()` when a nested
+per Navigator for the Navigator's lifetime (a field, not created in `build`: each rebuild would
+replace it with one that does not know the open routes, and the old one can keep UI captures off until the app restarts),
+and call its `dispose()` when a nested
 Navigator goes away while the app keeps running.
 
 Touch recording defaults to `false`. Enable it in `Retrec.startRecording` configuration, then disable it on PIN screens
 with `enableTouchRecording: false`. Android records touches only while it allows UI captures: they also need
-`uiCapturingEnabled: true` and the backend allowing UI captures, and a registered screen with
-`enableUiCapturesRecording: false` turns touches off too. A covered route without UI captures that is still drawn (a
-back gesture, see "Screen recording permissions") stops touches once the Android SDK has applied its block. `RetrecHide` does not
-affect touches.
+`uiCapturingEnabled: true`, and a registered screen with `enableUiCapturesRecording: false` turns touches off too. A
+covered route without UI captures that is still drawn (a back gesture, see "Screen recording permissions") stops touches
+once the Android SDK has applied its block. `RetrecHide` does not affect touches.
 
 `Retrec.init` records uncaught Dart errors by chaining `FlutterError.onError` and `PlatformDispatcher.instance.onError`,
 so call it after other error reporters (Crashlytics, Sentry) set theirs. The previous `PlatformDispatcher` handler is
 then called in the zone in which `Retrec.init` ran: call `Retrec.init` in the zone where that reporter set its handler, or
-have the handler bound to its zone (`Zone.current.bindBinaryCallback`) when it is set.
+have the handler bound to its zone (`Zone.current.bindBinaryCallback`) when it is set. An error with the same type,
+library, handler and stack is recorded at most once every 5 seconds. The next one recorded counts those left out in
+`skippedRepeats`, so repeats that nothing follows are not counted. The other handlers still get every error.
 
 ### UI capturing, user ID and retention
 
-`RetrecRecordingConfiguration.uiCapturingEnabled` turns UI captures (visuals) on. It defaults to `false`, and the
-backend can only lower it. Hide private content with `RetrecHide` before enabling it. No screen text is recorded.
+`RetrecRecordingConfiguration.uiCapturingEnabled` turns UI captures (visuals) on. It defaults to `false`. Hide
+private content with `RetrecHide` before enabling it. No screen text is recorded.
 
 `Retrec.setUserId(accountId)` records your user's ID in the session, so that the sessions in which a person was signed in
 can be found and erased on request. Use an internal account ID, never an email, phone number or name. The ID identifies
@@ -153,7 +156,8 @@ Only the root (UI) isolate records. In other isolates (`compute`, `Isolate.run`)
 | `RetrecStateProvider` / `RetrecState` | `RetrecStateProvider` / `RetrecState` (+ `RetrecJsonState`, `RetrecValueListenableStateProvider`) |
 | `addEvent(eventId, state, timePassedMs)` | `Retrec.addEvent(id, state:, timePassed:)` |
 | `addApiRequest(...)`, OkHttp interceptor | `Retrec.addApiRequest(RetrecApiRequest(...))`, `RetrecHttpClient`, `RetrecDioInterceptor` |
-| `hideFromUiCapture(view)`, `Modifier.retrecHideFromUiCapture()` | `RetrecHide(child:, padding:)` |
+| `hideFromUiCapture(view)`, `Modifier.retrecHideFromUiCapture()` | `RetrecHide(child:, hide:, hideWhen:, padding:)` |
+| `hideWhen = RetrecHideWhen.OnOtherHiddenUnderneath(additionalRadiusDp)` | `hideWhen: RetrecHideWhen.onOtherHiddenUnderneath(additionalRadius:)` |
 | `setUserId(userId)` | `await Retrec.setUserId(userId)` |
 | `eraseAllData(listener)` | `await Retrec.eraseAllData()` (the listener's `isScheduled`) |
 | `RetrecRecordingConfiguration.Builder().setUiCapturingEnabled(...)` | `RetrecRecordingConfiguration(uiCapturingEnabled: ...)` |
@@ -204,6 +208,10 @@ Requests, touches, custom events, UI capture permissions and hiding are unchange
 `LongSpinner` counts only an indeterminate `ProgressIndicator` (`value` is `null`) or an animating
 `CupertinoActivityIndicator`, from `material_ui` and `cupertino_ui` or from Flutter's bundled libraries. A determinate
 indicator shows progress and is not reported.
+A spinner that stays mounted below opaque content in a `Stack` still counts: remove it once the content is loaded, or
+put `RetrecIgnoreUxIssues` around it. Any frame within a second of a tap counts as its response, so on a screen with a
+blinking text cursor or an endless animation, a `DeadTap` can be missed. The one or two frames that a list draws for a tap
+on a row without a callback do not count.
 The spinner check visits at most 1,024 widget-tree elements per sample, so a spinner after a long list in the tree, such
 as one shown over the list in a `Stack`, can be missed. `StateLostOnRotation` shares this limit: in a form
 with many text fields, only the first ones are checked.
@@ -253,12 +261,17 @@ removed, including overflow. Hiding is explicit: wrap every input or other widge
 `RetrecHide`, including password fields. An unwrapped password field is captured as drawn, including a briefly revealed
 typed character and "show password" contents. Video, camera and map textures are captured unless hidden by `RetrecHide`;
 live textures keep captures running even when Flutter widgets do not repaint. Texture pixels are sampled during
-rasterization and can be newer than the surrounding Flutter frame. Hide the whole texture widget to exclude it.
+rasterization and can be newer than the surrounding Flutter frame. Hide the whole texture widget to exclude it: **a separate `RetrecHide` that moves
+across a video or camera view, for example to follow a card in it, can lag behind the video by a frame.**
 The same rule applies to [Android platform views](#recording-android-platform-views) drawn as textures.
 
+Android's `FLAG_SECURE` and Flutter's `SensitiveContent` keep content out of screenshots and screen sharing, **not out of
+UI captures**. Use `RetrecHide` on such screens too, or turn UI captures off for them with
+`enableUiCapturesRecording: false`.
+
 Enable `RetrecHide` before or in the build that first paints private content. The change takes effect
-when it reaches `RenderRetrecHide`. Flutter discards a pending capture if the privacy policy changes
-and requests a fresh frame. It cannot recall frames already submitted while the content was public
+when it reaches `RenderRetrecHide`. An image already taken from an earlier frame still shows what was
+public in that frame. The SDK cannot recall frames already submitted while the content was public
 (for example when `hide` is switched on from a post-frame callback after a frame has already been submitted).
 
 #### Hiding is best effort
@@ -293,6 +306,22 @@ They stay stopped while such a hide stays mounted and hidden, also after the ren
 because its old picture can still hold a copy, and after hiding is switched off until the render object paints the hide
 itself once more. Other recording continues. The SDK reports the misuse once (debug builds also show it through
 `FlutterError.reportError`). The Android SDK records it as the integration error `FlutterHidePaintedDirectly`.
+
+Loading skeletons such as `Skeletonizer` (`skeletonizer` package) paint their child this way while they show. A
+`RetrecHide` inside one is not leaked, but the replay gets no new images until loading ends. Put `RetrecHide` around the
+skeleton with none inside, or keep the hidden widget out of the skeleton:
+
+```dart
+Skeletonizer(
+  enabled: isLoading,
+  child: Column(
+    children: [
+      Text(title),
+      Skeleton.replace(child: RetrecHide(child: Text(iban))), // Not built while loading.
+    ],
+  ),
+)
+```
 
 What a hidden subtree shows in the Overlay through an `OverlayPortal` (tooltips, `MenuAnchor` and `DropdownMenu` menus,
 `Autocomplete` options) is masked too, at the Overlay's nearest repaint boundary: usually the whole screen is black
@@ -341,13 +370,62 @@ Heroes that `FloatingActionButton`, `SnackBar`, `MaterialBanner`, `CupertinoNavi
 the button's label or the bar's title, with none around it, or turn the flight off (`heroTag: null`,
 `transitionBetweenRoutes: false`).
 
+`OpenContainer` (`animations` package) draws its closed and its open content in a new route while it opens and closes, so
+a `RetrecHide` around it does not cover them there. Put one inside each builder that shows private content:
+
+```dart
+OpenContainer(
+  closedBuilder: (_, open) => RetrecHide(child: AccountCard(onTap: open)),
+  openBuilder: (_, close) => RetrecHide(child: AccountDetails(onClose: close)),
+)
+```
+
+#### Blur and glass above hidden content
+
+A frosted or liquid glass bar shows a scattered copy of what lies below it. `RetrecHide` content is already black in that
+copy, so a `BackdropFilter` needs nothing more, also while hidden content moves. The SDK cannot record a glass widget
+that composites with its own `Layer` class, and takes no images while it shows. For such a widget, or to leave a glass
+widget out while hidden content is below it, use `hideWhen: RetrecHideWhen.onOtherHiddenUnderneath(...)`:
+
+```dart
+RetrecHide(
+  // How far around itself the glass can draw from, in logical pixels.
+  hideWhen: const RetrecHideWhen.onOtherHiddenUnderneath(additionalRadius: 48),
+  child: GlassBar(),
+)
+```
+
+The whole widget is then black on an image on which other hidden content overlaps it, or comes within
+`additionalRadius` of it. Otherwise it is recorded as it looks.
+
+| Widget above hidden content | Without `RetrecHide` | With `onOtherHiddenUnderneath` |
+| --- | --- | --- |
+| `BackdropFilter` | Recorded; the hidden content is black in it. | Black while hidden content is within the radius. |
+| Glass that composites with its own `Layer` class | No new images while it shows. | Always black; the rest of the screen is recorded. |
+
+* The radius says how far around itself the glass can draw from. Use at least three times the
+  sigma of the blur, plus how far a lens moves the content. A scale around the `RetrecHide` enlarges the radius too; one
+  inside it must be included. `double.infinity` hides the widget whenever other hidden content is on the image.
+* Pass one radius for the largest blur the widget ever has.
+* Hidden content inside the widget counts too, and so does another such widget while it is black.
+* Everything else the SDK records black counts as well, such as a platform view (a map or web view): glass within reach of
+  one is always black.
+* Hidden content below a perspective or an image filter, such as inside a `ListWheelScrollView`, counts as within every
+  radius: the SDK cannot tell where it is drawn.
+* Put it around all widgets of a glass package, including one that groups several glass shapes.
+* The replay shows nothing the widget draws outside its bounds, enlarged by `padding`. The app's own screen does not
+  change.
+* The default, `RetrecHideWhen.always()`, hides the widget on every image. Use it for private content, and for a widget
+  that draws its own image of the screen (`toImage`), which can show hidden content at any time.
+
 #### Animated visibility
 
 **Content whose visibility is animated must be hidden through a parent that stays mounted, visible and in place for the
 whole animation.** Put `RetrecHide` on a visibility-stable parent outside widgets that animate a child in or out:
 `AnimatedSwitcher`, `AnimatedCrossFade`, `PageTransitionSwitcher` (`animations` package), `Visibility`/`Offstage`
 toggles, and `AnimatedOpacity` to `0` followed by removal. For `AnimatedList`, `SliverAnimatedList` and `AnimatedGrid`
-removals, either wrap the whole list in `RetrecHide` or also wrap the widget returned by the `removeItem` builder.
+removals, either wrap the whole list in `RetrecHide` or also wrap the widget returned by the `removeItem` or `removeAllItems`
+builder.
 
 This rule is **not** about scrolling, keyboard resize or layout changes, nor about content that stays mounted while it
 moves, scales, rotates or exits as part of a route transition: `RetrecHide` follows those in place.
@@ -423,14 +501,18 @@ still reads the pixels to check whether the frame changed.
 #### Lint checks
 
 [`retrec_replay_lint`](../retrec_replay_lint) is a Dart analyzer plugin (`analysis_server_plugin`, Dart 3.10+) that flags
-the `RetrecHide` patterns above at analysis time.
+the `RetrecHide` patterns above, and a `RetrecNavigatorObserver` created in `build`, at analysis time. It does not see a
+`RetrecHide` assigned to a variable after its declaration or one inside your own wrapper widget.
 
 Enable it in your project's `analysis_options.yaml`:
 
 ```yaml
 plugins:
   retrec_replay_lint:
-    path: ../path/to/packages/retrec_replay_lint
+    git:
+      url: https://github.com/Retrec/flutter-replay-releases.git
+      path: packages/retrec_replay_lint
+      ref: v1.0.6
 ```
 
 Dart has no build-failing severity like Android's `FATAL` with `lintVital`; `dart analyze` and `flutter analyze` exit
@@ -441,11 +523,14 @@ non-zero on any `error` or `warning` diagnostic, so failing the build means runn
 | Rule id | Severity | Reports | Blind spots |
 |---|---|---|---|
 | `retrec_hide_outside_hero` | `ERROR` | A `Hero` under an enabled `RetrecHide` whose `child` omits `RetrecHide`, or a `Hero` with a `flightShuttleBuilder` / `placeholderBuilder` that omits `RetrecHide` while its child or an ancestor is hidden. | Only follows helpers and widgets in the same library up to 3 calls deep; stops at compiled packages; does not check the matching `Hero` in another route file. |
-| `retrec_hide_in_removed_list_item` | `ERROR` | `AnimatedList`, `SliverAnimatedList` or `AnimatedGrid` whose `itemBuilder` builds an enabled `RetrecHide` while a `removeItem` call in the same library omits `RetrecHide` (and the list itself is not wrapped in `RetrecHide`). | Same-library correlation only (up to 3 calls deep); stops at compiled packages and cross-library builders. |
+| `retrec_hide_outside_open_container` | `ERROR` | An `OpenContainer` (`animations` package) under an enabled `RetrecHide` whose `closedBuilder` or `openBuilder` omits `RetrecHide`: both are drawn in a new route while it opens and closes. | Same library up to 3 calls deep. |
+| `retrec_hide_in_removed_list_item` | `ERROR` | `AnimatedList`, `SliverAnimatedList` or `AnimatedGrid` whose `itemBuilder` builds an enabled `RetrecHide` while a `removeItem` or `removeAllItems` call in the same library omits `RetrecHide` (and the list itself is not wrapped in `RetrecHide`). | Same-library correlation only (up to 3 calls deep); stops at compiled packages and cross-library builders. |
 | `retrec_hide_in_animated_switch` | `ERROR` (key+hide race) / `WARNING` (other) | An enabled `RetrecHide` inside `AnimatedSwitcher`, `AnimatedCrossFade`, `PageTransitionSwitcher`, or `Visibility` / `Offstage` with a non-constant flag, with no outer enabled `RetrecHide`. Reports `ERROR` when `AnimatedSwitcher.child`'s `key` and inner `RetrecHide.hide` read the same variable. | Same-library up to 3 calls deep; does not follow custom animation wrappers or external packages. |
-| `retrec_hide_around_copy_source` | `WARNING` | Content passed under an enabled `RetrecHide` without its own `RetrecHide` to `showDialog`, `showGeneralDialog`, `showModalBottomSheet`, `showBottomSheet`, `showMenu`, `PopupMenuButton.itemBuilder`, `DropdownButton.items`, `Draggable.feedback`, `CupertinoContextMenu.child`, `OverlayEntry.builder`, or `ReorderableListView`. | Same-library up to 3 calls deep; may flag public dialogs opened from hidden widgets (suppress with `// ignore: retrec_replay_lint/retrec_hide_around_copy_source` after verifying); does not follow custom overlay helpers in other libraries. |
+| `retrec_hide_around_copy_source` | `WARNING` | Content passed under an enabled `RetrecHide` without its own `RetrecHide` to `showDialog`, `showAdaptiveDialog`, `showGeneralDialog`, `showCupertinoDialog`, `showCupertinoModalPopup`, `showCupertinoSheet`, `showModalBottomSheet`, `showBottomSheet`, `showMenu`, `SnackBar`, `PopupMenuButton.itemBuilder`, `DropdownButton.items`, `DropdownButtonFormField.items`, `Draggable.feedback`, `CupertinoContextMenu.child`, `OverlayEntry.builder`, or `ReorderableListView`. | Same-library up to 3 calls deep; may flag public dialogs opened from hidden widgets (suppress with `// ignore: retrec_replay_lint/retrec_hide_around_copy_source` after verifying); does not follow custom overlay helpers in other libraries. |
 | `retrec_hide_image_of_widget` | `WARNING` | `toImage` / `toImageSync` called on `RenderRepaintBoundary`, `OffsetLayer` or `Scene` in a library that also builds an enabled `RetrecHide`. | Same-library heuristic; misses `toImage` called in a library without `RetrecHide`, and cannot prove whether the image is drawn inside `RetrecHide`. |
 | `retrec_hide_painted_directly` | `ERROR` | Direct `child.paint(context, offset)` on a `RenderObject` inside `RenderObject.paint` instead of `context.paintChild(child, offset)`. | Does not follow dynamic receivers or helper methods outside `paint`. |
+| `retrec_hide_inside_skeleton` | `WARNING` | An enabled `RetrecHide` inside a `Skeletonizer` or `SliverSkeletonizer` (`skeletonizer` package) that can be enabled: the replay gets no new images while the skeleton shows. `Skeleton.replace` and `Skeleton.ignore` around the hide are fine. | Same library up to 3 calls deep. |
+| `retrec_navigator_observer_in_build` | `WARNING` | A `RetrecNavigatorObserver` created in a widget's `build` method. | Same-library up to 3 calls deep. |
 
 **A clean lint report does not guarantee coverage.** Always verify captures in your own app.
 
@@ -551,9 +636,11 @@ the Android SDK, which, once it has applied the block, stops touch recording as 
 `enableUiCapturesRecording: false`, records the UI captures as disabled by a screen, and starts capturing again at the
 next eligible frame after the block, under the normal pacing. The route's own touch flag applies only while it is registered (the cases
 above), and content it shows outside its own route (an outer Overlay, a Hero, a dialog it opened) is not covered by it.
-A nested Navigator's observer is not told that an outer route covers it, so its restrictions stay until it changes.
+A nested Navigator's observer is not told that an outer route covers it, so its restrictions stay until it changes. Those
+of a page it just closed stay too if an outer page with no transition, or a shorter one, opens at the same moment: Flutter
+pauses the closing transition. Close the restricted page first, or open the next one on the same Navigator.
 Visual hiding has no touch option; disable touch recording on the whole PIN screen. UI captures remain subject to the
-session's `uiCapturingEnabled` and backend permissions.
+session's `uiCapturingEnabled`.
 
 ### Pause UI captures
 
@@ -589,6 +676,10 @@ recorder applies it); it also completes where there is no native side (other pla
 failed attach), and `isAcknowledged` stays `true` after `unregister()`, so neither tells whether a restriction is in
 force now. Awaiting it is therefore a privacy gate only in an engine with a working plugin: in another engine it
 completes once the attach result is known while a recorder started elsewhere in the process may be running.
+
+An app with several Flutter engines (add-to-app) shares one recording. An engine that keeps running off screen on a
+screen with `enableUiCapturesRecording: false` keeps UI captures off for the whole app. Pop that screen, or destroy the
+engine, when the user leaves its Flutter view.
 
 ### Kept-alive tabs
 

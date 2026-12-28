@@ -8,6 +8,9 @@ enum RetrecUxOrientation { portrait, landscape }
 final class RetrecUxFieldState {
   const RetrecUxFieldState({required this.key, required this.length, required this.isRotationStateIgnored});
 
+  /// Starts the [key] of a field that is known only by its position.
+  static const String positionPrefix = 'field:';
+
   final String key;
   final int length;
   final bool isRotationStateIgnored;
@@ -21,6 +24,9 @@ final class RetrecUxRotationStateTracker {
   static final String eventId = retrecUxEventId(RetrecRecordingUxIssue.stateLostOnRotation);
   static const int minSettlingSamples = 4;
   static const int minSettlingMs = 2000;
+
+  /// A screen that opens later than this after it was left is a new visit, not one that a rotation built again.
+  static const int maxAwayMs = 5000;
 
   final RetrecUxEventSink _report;
 
@@ -120,6 +126,11 @@ final class RetrecUxRotationStateTracker {
       return;
     }
 
+    if (_settlingSamples == 0 && atMs - departure.atMs > maxAwayMs) {
+      _departure = null;
+      return;
+    }
+
     _settlingSamples++;
     for (final entry in _currentLengths.entries) {
       if (entry.value > 0) departure.restoredKeys.add(entry.key);
@@ -133,11 +144,24 @@ final class RetrecUxRotationStateTracker {
     final isLost = _currentLengths.entries.any((MapEntry<String, int> entry) {
       final had = departure.lengths[entry.key] ?? 0;
       final isIgnored = _currentIgnoredKeys.contains(entry.key) || departure.ignoredKeys.contains(entry.key);
-      return had > 0 && entry.value == 0 && !departure.restoredKeys.contains(entry.key) && !isIgnored;
+      return had > 0 &&
+          entry.value == 0 &&
+          !departure.restoredKeys.contains(entry.key) &&
+          !isIgnored &&
+          !(entry.key.startsWith(RetrecUxFieldState.positionPrefix) && _isMoved(had, departure.lengths));
     });
     if (isLost) {
       _report(eventId);
     }
+  }
+
+  /// Whether a text of [length] only has another position: a field that the new layout adds above it took the old one.
+  /// As many fields without a key as [before] then still hold a text of that length.
+  bool _isMoved(int length, Map<String, int> before) {
+    int count(Map<String, int> lengths) => lengths.entries
+        .where((entry) => entry.key.startsWith(RetrecUxFieldState.positionPrefix) && entry.value == length)
+        .length;
+    return count(_currentLengths) >= count(before);
   }
 
   static Map<String, int> _toCurrentLengths(List<RetrecUxFieldState> fields) {

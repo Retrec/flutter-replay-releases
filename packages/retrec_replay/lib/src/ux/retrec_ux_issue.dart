@@ -27,7 +27,8 @@ enum RetrecUxIssue {
   rageTap,
 
   /// `DisabledTap` for a tap that lands on a disabled control inside the marked subtree. A tap whose `DisabledTap` is
-  /// ignored is also never part of a `RageTap`.
+  /// ignored is also never part of a `RageTap`. A disabled segment of a Cupertino segmented control and a disabled
+  /// `CupertinoContextMenuAction` do not tell that they are disabled: a tap on one is a `DeadTap`.
   disabledTap,
 
   /// `StateLostOnRotation` for an editable text field inside the marked subtree.

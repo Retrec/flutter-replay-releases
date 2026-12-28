@@ -2,6 +2,8 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
+import '../retrec_error_throttle.dart';
+
 /// Testable in-RAM state backing `RetrecErrorReporterStore`.
 final class RetrecErrorReporterStoreImpl {
   bool isInstalled = false;
@@ -9,6 +11,7 @@ final class RetrecErrorReporterStoreImpl {
   ui.ErrorCallback? previousDispatcherHandler;
   FlutterExceptionHandler? flutterHandler;
   ui.ErrorCallback? dispatcherHandler;
+  RetrecErrorThrottle throttle = RetrecErrorThrottle();
 
   void reset() {
     if (!isInstalled) return;
@@ -20,5 +23,6 @@ final class RetrecErrorReporterStoreImpl {
     previousDispatcherHandler = null;
     flutterHandler = null;
     dispatcherHandler = null;
+    throttle = RetrecErrorThrottle();
   }
 }

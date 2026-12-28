@@ -57,7 +57,7 @@ final class RetrecUxMonitor {
   }
 
   static const Duration sampleInterval = Duration(milliseconds: 500);
-  static const int maxTreeNodes = 512;
+  static const int maxTreeNodes = 2048;
 
   /// Elements one sample walks. A text field alone takes about 50, so this covers a form of about 10.
   static const int maxSampledNodes = 1024;

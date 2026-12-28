@@ -181,14 +181,16 @@ final class RetrecNavigatorObserverImpl {
     _stuck.clear();
   }
 
+  /// The route's controller is followed, not its `animation`: that one reads as completed while Flutter holds the route
+  /// offstage to measure it, and tells nothing when the transition ends meanwhile.
   void _trackEntering(Route<dynamic> route) {
     if (route is! TransitionRoute<dynamic>) return;
-    final animation = route.animation;
-    if (animation == null || _entering.containsKey(route)) return;
-    if (animation.isCompleted) return _releaseCovered(route);
+    // ignore: invalid_use_of_protected_member
+    final controller = route.controller;
+    if (controller == null || _entering.containsKey(route)) return;
+    if (controller.isCompleted) return _releaseCovered(route);
     void listener(AnimationStatus status) {
-      final isMeasured = route is ModalRoute<dynamic> && route.offstage;
-      if (isMeasured || status == AnimationStatus.forward || status == AnimationStatus.reverse) return;
+      if (status == AnimationStatus.forward || status == AnimationStatus.reverse) return;
       final wasStuck = _stuck.contains(route);
       _stopEntering(route);
       if (status == AnimationStatus.completed) _releaseCovered(route);
@@ -196,7 +198,7 @@ final class RetrecNavigatorObserverImpl {
     }
 
     _entering[route] = listener;
-    animation.addStatusListener(listener);
+    controller.addStatusListener(listener);
   }
 
   /// [route] is fully shown: if opaque, it covers every route below, so one whose transition never ends is not waited
@@ -214,15 +216,16 @@ final class RetrecNavigatorObserverImpl {
   static bool _isPartway(Route<dynamic> route) {
     if (route is! TransitionRoute<dynamic>) return false;
     // ignore: invalid_use_of_protected_member
-    final isAnimating = route.controller?.isAnimating ?? true;
-    return !isAnimating && !(route.animation?.isCompleted ?? true);
+    final controller = route.controller;
+    return controller != null && !controller.isAnimating && !controller.isCompleted;
   }
 
   void _stopEntering(Route<dynamic> route) {
     _stuck.remove(route);
     final listener = _entering.remove(route);
     if (listener == null || route is! TransitionRoute<dynamic>) return;
-    route.animation?.removeStatusListener(listener);
+    // ignore: invalid_use_of_protected_member
+    route.controller?.removeStatusListener(listener);
   }
 
   void _trackLeaving(Route<dynamic> route) {

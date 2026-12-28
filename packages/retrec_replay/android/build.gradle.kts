@@ -1,8 +1,8 @@
 group = "io.retrec.replay.flutter"
-version = "1.0.3"
+version = "1.0.6"
 
 /** The plugin's Android code: the obfuscated Retrec Android SDK module `io.retrec.replay.internal:flutter`; only the entry point is here. **/
-val retrecAndroidSdkVersion = "1.0.3"
+val retrecAndroidSdkVersion = "1.0.6"
 
 buildscript {
     val kotlinVersion = "2.4.0"

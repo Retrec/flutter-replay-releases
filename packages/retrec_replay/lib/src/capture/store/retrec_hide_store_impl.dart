@@ -35,7 +35,7 @@ final class RetrecHideStoreImpl {
 
   Set<RenderRetrecHide> attachedHidesSnapshot() => Set<RenderRetrecHide>.of(_attachedHides);
 
-  void bumpMaskRevision() => _hideMaskRevision++;
+  int bumpMaskRevision() => ++_hideMaskRevision;
 
   void recordHiddenHideRemoval() => hiddenHideRemovals++;
 
@@ -46,11 +46,12 @@ final class RetrecHideStoreImpl {
     return _detachedHiddenLayers.isNotEmpty || _hasDetachedDirectPaint;
   }
 
-  void attachHide(RenderRetrecHide hide, WeakReference<ContainerLayer>? detachedEntry, {required bool masksCapture}) {
+  /// The new mask revision if the attached hide masks captures.
+  int? attachHide(RenderRetrecHide hide, WeakReference<ContainerLayer>? detachedEntry, {required bool masksCapture}) {
     _attachedHides.add(hide);
     // Back in the registry, which covers a retained layer for as long as it holds what a masked paint left.
     if (detachedEntry != null) _detachedHiddenLayers.remove(detachedEntry);
-    if (masksCapture) _hideMaskRevision++;
+    return masksCapture ? bumpMaskRevision() : null;
   }
 
   WeakReference<ContainerLayer>? detachHide(
@@ -62,7 +63,6 @@ final class RetrecHideStoreImpl {
   }) {
     WeakReference<ContainerLayer>? retainedEntry;
     if (masksCapture) {
-      _hideMaskRevision++;
       final isLayerRetained = captureLayer != null && captureLayer.attached;
       if (isLayerRetained) {
         retainedEntry = WeakReference<ContainerLayer>(captureLayer);

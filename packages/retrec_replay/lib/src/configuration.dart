@@ -77,14 +77,14 @@ final class RetrecRecordingConfiguration {
   });
 
   /// Whether UI captures (visuals) are recorded. Defaults to false: hide private content with `RetrecHide` before
-  /// enabling it. Content inside `RetrecHide` is left out of the visuals, and the backend can only lower this.
+  /// enabling it. Content inside `RetrecHide` is left out of the visuals.
   final bool uiCapturingEnabled;
 
   /// Enables touch recording for this session. Defaults to false. Android records touches only while it allows UI
-  /// captures: with [uiCapturingEnabled] `false`, while the backend turns UI captures off, or while a registered screen
-  /// disables UI captures, no touch is recorded even when this is `true`. Active screens can only restrict it. A
-  /// covered `RetrecNavigatorObserver` route without UI captures that is still drawn (a back gesture) stops touches once
-  /// the Android SDK has applied its block. `RetrecHide` never stops touch recording.
+  /// captures: with [uiCapturingEnabled] `false`, or while a registered screen disables UI captures, no touch is
+  /// recorded even when this is `true`. Active screens can only restrict it. A covered `RetrecNavigatorObserver` route
+  /// without UI captures that is still drawn (a back gesture) stops touches once the Android SDK has applied its block.
+  /// `RetrecHide` never stops touch recording.
   final bool enableTouchRecording;
 
   /// Kept for compatibility with the Android `RetrecRecordingConfiguration`. The Android SDK tracks memory leaks only in

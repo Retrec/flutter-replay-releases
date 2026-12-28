@@ -33,20 +33,7 @@ final class RetrecFrameComparisonService {
     _isLastCaptureSkipped = false;
   }
 
-  /// Native holds what it accepted. Dart's copy only serves the comparison of a capture under the same explicit hide
-  /// policy, so any explicit hide change since it was retained (in either direction, which advances `hideMaskRevision`)
-  /// drops it at the next frame or tick, before native readiness, throttling or a capture in flight are considered:
-  /// native may not be ready for a long time. Readiness, pacing, health messages and what was already sent stay as they
-  /// are; the next capture is sent. Derived policies (platform views, wide masks, links) can change without advancing
-  /// that revision, so this check does not cover them.
-  void dropIfPolicyChanged(int currentHideMaskRevision) {
-    final accepted = _acceptedFrame;
-    if (accepted != null && accepted.policy != currentHideMaskRevision) _acceptedFrame = null;
-  }
-
-  void retain(RetrecFrameKey key, ByteData pixels, int policy) {
-    _acceptedFrame = (key: key, pixels: pixels, policy: policy);
-  }
+  void retain(RetrecFrameKey key, ByteData pixels) => _acceptedFrame = (key: key, pixels: pixels);
 
   /// Records a capture that was really sent and accepted by native, starting the next refresh deadline from
   /// [startedAt].

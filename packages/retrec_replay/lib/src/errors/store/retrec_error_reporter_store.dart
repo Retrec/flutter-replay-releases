@@ -2,6 +2,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
+import '../retrec_error_throttle.dart';
 import 'retrec_error_reporter_store_impl.dart';
 
 /// Process-scope in-RAM store for `RetrecErrorReporter` state. Holds no logic; delegates to [RetrecErrorReporterStoreImpl].
@@ -22,6 +23,9 @@ abstract final class RetrecErrorReporterStore {
 
   static ui.ErrorCallback? get dispatcherHandler => _impl.dispatcherHandler;
   static set dispatcherHandler(ui.ErrorCallback? value) => _impl.dispatcherHandler = value;
+
+  static RetrecErrorThrottle get throttle => _impl.throttle;
+  static set throttle(RetrecErrorThrottle value) => _impl.throttle = value;
 
   static void reset() => _impl.reset();
 }

@@ -123,7 +123,7 @@ abstract final class Retrec {
   /// Flutter UI captures stop before this returns. Touch recording, and UI captures of native screens in the same app,
   /// stop once the returned future completes: await it before presenting the sensitive content. The future completes
   /// with an error when the native SDK cannot pause; touches are then
-  /// still recorded. Pausing again does nothing. The pause is independent of screens and of the recording and remote
+  /// still recorded. Pausing again does nothing. The pause is independent of screens and of the recording
   /// configuration: UI captures run only while none of them stops them. It may be called after init and before
   /// [startRecording], which then starts paused. It ends with this isolate, also at a hot restart. The native
   /// `Retrec.pauseUiCaptures` and other Flutter engines pause on their own: captures continue once none of them pauses.

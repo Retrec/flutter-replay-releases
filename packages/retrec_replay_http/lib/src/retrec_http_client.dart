@@ -13,7 +13,8 @@ final Expando<RetrecIgnoreExcessiveApiCalls> _ignoredExcessiveApiCalls = Expando
 final Expando<RetrecIgnoreApiError> _ignoredApiErrors = Expando<RetrecIgnoreApiError>();
 
 /// Convenience helpers for setting [RetrecIgnoreExcessiveApiCalls] and [RetrecIgnoreApiError] on a `package:http`
-/// [http.BaseRequest] in memory. The markers are never sent over the network.
+/// [http.BaseRequest] in memory. The markers are never sent over the network. A copy of the request, as `RetryClient`
+/// sends one, has none: use the client's predicates there.
 extension RetrecHttpRequestUxExtension on http.BaseRequest {
   /// Sets whether this request is excluded from `ExcessiveApiCalls` UX issue detection.
   /// Pass `true` (default) to ignore, or `false` to keep included (overriding any client-level predicate).
@@ -135,7 +136,38 @@ class RetrecHttpClient extends http.BaseClient {
          skippedUrlParameters: skippedUrlParameters,
        );
 
+  /// Like the unnamed constructor, but instead of taking a [transform] it replaces the value of every JSON field named
+  /// in [redactedJsonFields] in a captured request or response body, at any depth (see [RetrecApiRequestBuilder]).
+  /// Bodies are recorded only with [captureRequestBody] and [captureResponseBody].
+  RetrecHttpClient.withRedactedJsonFields({
+    required Set<String> redactedJsonFields,
+    http.Client? inner,
+    bool captureRequestBody = false,
+    bool captureResponseBody = false,
+    Set<String> redactedHeaders = const <String>{},
+    Set<String> skippedHeaders = const <String>{},
+    Set<String> redactedUrlParameters = const <String>{},
+    Set<String> skippedUrlParameters = const <String>{},
+    this.ignoreExcessiveApiCalls,
+    this.ignoreApiError,
+    this.responseBuilder,
+    void Function(RetrecApiRequest request)? report,
+  }) : transform = null,
+       _inner = inner ?? http.Client(),
+       _report = report ?? Retrec.addApiRequest,
+       _isDefaultReport = report == null,
+       _builder = RetrecApiRequestBuilder(
+         captureRequestBody: captureRequestBody,
+         captureResponseBody: captureResponseBody,
+         redactedHeaders: redactedHeaders,
+         skippedHeaders: skippedHeaders,
+         redactedUrlParameters: redactedUrlParameters,
+         skippedUrlParameters: skippedUrlParameters,
+         redactedJsonFields: redactedJsonFields,
+       );
+
   final http.Client _inner;
+  bool _isClosed = false;
   final RetrecApiRequestBuilder _builder;
   final void Function(RetrecApiRequest request) _report;
   final bool _isDefaultReport;
@@ -182,6 +214,7 @@ class RetrecHttpClient extends http.BaseClient {
     // The predicate or the app's error handler may have stopped recording. The request still goes out unchanged and
     // its started request is still finished.
     final requestBodyKey = _builder.captureRequestBody && Retrec.isRecording ? _keepRequestBody(request) : null;
+    final wasClosed = _isClosed;
     final http.StreamedResponse response;
     try {
       response = await _inner.send(request);
@@ -197,7 +230,8 @@ class RetrecHttpClient extends http.BaseClient {
           requestHeaders: _entries(request.headers),
           requestBody: requestBody,
           error: error,
-          isCanceled: error is http.RequestAbortedException,
+          // Closing a client ends its running requests, as a screen does that is disposed.
+          isCanceled: error is http.RequestAbortedException || (_isClosed && !wasClosed),
           requestBodySizeBytes: _bodySize(_requestLength(request)),
         ),
         sessionId: sessionId,
@@ -538,7 +572,7 @@ class RetrecHttpClient extends http.BaseClient {
     required String? sessionId,
     required bool isApiErrorIgnored,
   }) =>
-      (_ResponsePreview? preview, {required bool isUnknown}) => reporter.emit(
+      (_ResponsePreview? preview, {required bool isUnknown, Object? error}) => reporter.emit(
         () {
           if (preview == null) return redacted;
           final (:text, :isTruncated) = preview.takeResult();
@@ -551,7 +585,14 @@ class RetrecHttpClient extends http.BaseClient {
                   contentType: preview.contentType,
                   isTruncated: isTruncated || isUnknown,
                 );
-          return _withResponseBody(redacted, body, isTruncated: isTruncated, isUnknown: isUnknown);
+          return _withResponseBody(
+            redacted,
+            body,
+            isTruncated: isTruncated,
+            isUnknown: isUnknown,
+            error: error,
+            isClosed: reporter._client._isClosed,
+          );
         },
         notifyCall: notifyCall,
         sessionId: sessionId,
@@ -562,14 +603,20 @@ class RetrecHttpClient extends http.BaseClient {
   /// builder gives a report with that body: a cut in the metadata (the only mark [report] can have) wins, then the
   /// body's [isTruncated], then [isUnknown]; no body adds no mark. Its maps are [report]'s, which is used once. A field
   /// added to [RetrecApiRequest] must be copied here too, as in [RetrecApiRequest.withIgnoreApiErrorEvent].
+  /// [error] is what broke the body off while the app read it. Only the answer decides about `ApiError`, as on Android,
+  /// so a successful one that broke off counts as none. [isClosed] is whether closing the client broke it off.
   static RetrecApiRequest _withResponseBody(
     RetrecApiRequest report,
     String? body, {
     required bool isTruncated,
     required bool isUnknown,
+    required Object? error,
+    required bool isClosed,
   }) {
-    if (body == null) return report;
-    final bodyTruncation = isTruncated
+    if (body == null && error == null) return report;
+    final bodyTruncation = body == null
+        ? null
+        : isTruncated
         ? RetrecApiRequestTruncation.truncated
         : isUnknown
         ? RetrecApiRequestTruncation.unknown
@@ -584,12 +631,12 @@ class RetrecHttpClient extends http.BaseClient {
       responseCode: report.responseCode,
       responseHeaders: report.responseHeaders,
       responseBody: body,
-      error: report.error,
+      error: error?.runtimeType.toString() ?? report.error,
       startedAtUnixMs: report.startedAtUnixMs,
       truncation: report.truncation ?? bodyTruncation,
       ignoreExcessiveApiCalls: report.ignoreExcessiveApiCalls,
-      ignoreApiErrorEvent: report.ignoreApiErrorEvent,
-      isCanceled: report.isCanceled,
+      ignoreApiErrorEvent: report.ignoreApiErrorEvent || (error != null && report.responseCode! < 400),
+      isCanceled: report.isCanceled || error is http.RequestAbortedException || (error != null && isClosed),
       requestBodySizeBytes: report.requestBodySizeBytes,
       responseBodySizeBytes: report.responseBodySizeBytes,
     );
@@ -655,7 +702,10 @@ class RetrecHttpClient extends http.BaseClient {
       headers.entries.toList(growable: false);
 
   @override
-  void close() => _inner.close();
+  void close() {
+    _isClosed = true;
+    _inner.close();
+  }
 }
 
 /// Emits reports and reports app callback failures once per client. Holds the client, never a request or response.
@@ -715,7 +765,7 @@ final class _Reporter {
 }
 
 /// Builds and emits a previewed body's report, with the body of the preview it is given.
-typedef _PreviewReport = void Function(_ResponsePreview? preview, {required bool isUnknown});
+typedef _PreviewReport = void Function(_ResponsePreview? preview, {required bool isUnknown, Object? error});
 
 /// The previewed body. The runtime keeps its preview and the callback that emits the report (with the report redacted at
 /// the response headers, which holds the request body when captured) under this stream until the report is emitted or
@@ -736,13 +786,13 @@ final class _PreviewStream {
 
   /// Takes the pending report out of the shared state: an app cancelling the body from its handler, or a `report`
   /// callback cancelling it, can then neither lose the report nor the event that triggered it.
-  void Function()? _take({bool isUnknown = false, bool hasBody = true}) {
+  void Function()? _take({bool isUnknown = false, bool hasBody = true, Object? error}) {
     final pending = _pending;
     _release();
     if (pending == null) return null;
     final (preview, report) = pending;
     final body = hasBody ? preview : null;
-    return () => report(body, isUnknown: isUnknown);
+    return () => report(body, isUnknown: isUnknown, error: error);
   }
 
   /// A body cancelled before its report is reported without a response body, after the cancellation reached the source,
@@ -772,7 +822,7 @@ final class _PreviewStream {
         report?.call();
       },
       handleError: (Object error, StackTrace stack, EventSink<List<int>> sink) {
-        final report = _take(isUnknown: true);
+        final report = _take(isUnknown: true, error: error);
         sink.addError(error, stack);
         report?.call();
       },

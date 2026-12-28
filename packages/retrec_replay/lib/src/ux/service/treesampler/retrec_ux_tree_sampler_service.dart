@@ -95,6 +95,8 @@ final class RetrecUxTreeSamplerService {
         if (ignored.contains(RetrecUxIssue.longSpinner)) {
           ignoredSpinners.add(element);
         }
+        // An adaptive indicator builds a second one, the same spinner on screen.
+        return;
       } else if (collectFields &&
           !hidden &&
           !ignored.contains(RetrecUxIssue.stateLostOnRotation) &&
@@ -238,7 +240,7 @@ final class RetrecUxTreeSamplerService {
     final key = widget.key;
     // Arbitrary ValueKey values may contain user data or run app code in toString().
     if (key is ValueKey<String> || key is ValueKey<int>) return 'key:${key.hashCode}';
-    return 'field:$ordinal';
+    return '${RetrecUxFieldState.positionPrefix}$ordinal';
   }
 }
 

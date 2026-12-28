@@ -16,6 +16,7 @@ final class RetrecUxTapInspection {
     required this.visualRevision,
     required this.screenRevision,
     this.isRageTapIgnoredByScreen = false,
+    this.isInert = false,
   });
 
   final bool isInteractive;
@@ -27,6 +28,9 @@ final class RetrecUxTapInspection {
   /// Whether the screen in front at the press ignores `RageTap`. A run can be decided after that screen left, when
   /// native no longer applies its ignores. Its `DeadTap` and `DisabledTap` ignores do not suppress a `RageTap`.
   final bool isRageTapIgnoredByScreen;
+
+  /// Whether the target looks tappable but nothing at the press takes taps, such as a `ListTile` without a callback.
+  final bool isInert;
 }
 
 /// Detects `DeadTap`, `DisabledTap`, and `RageTap` on Flutter widgets using the same thresholds and ignore rules as
@@ -52,6 +56,10 @@ final class RetrecUxTapDetector {
   static const double nearDp = 8.0;
   static const int minRageTaps = 3;
   static const int maxPending = 32;
+
+  /// The frames that one press nothing takes can draw by itself. The drag recognizer of a list around it then wins, so
+  /// the list starts a scroll at the press and ends it at the release, each with one frame.
+  static const int maxInertPressFrames = 2;
 
   final RetrecUxEventSink _report;
   final RetrecUxRequestTracker _requestTracker;
@@ -122,7 +130,7 @@ final class RetrecUxTapDetector {
     final nowMs = _nowMs();
     for (final tap in _pending) {
       if (tap.drawnByDeadline == null && tap.outcome == _TapOutcome.pending && nowMs - tap.upAtMs > responseWindowMs) {
-        tap.drawnByDeadline = _visualRevision() != tap.inspection.visualRevision;
+        tap.drawnByDeadline = _isDrawnSince(tap);
       }
     }
   }
@@ -154,8 +162,20 @@ final class RetrecUxTapDetector {
       tap.outcome = screenChanged || requested ? _TapOutcome.responded : _TapOutcome.disabled;
       return;
     }
-    final drawn = tap.drawnByDeadline ?? _visualRevision() != tap.inspection.visualRevision;
+    final drawn = tap.drawnByDeadline ?? _isDrawnSince(tap);
     tap.outcome = screenChanged || requested || drawn ? _TapOutcome.responded : _TapOutcome.dead;
+  }
+
+  /// Whether a frame that can be the answer to [tap] was drawn since its press. An inert press is answered only by more
+  /// frames than it and the inert presses after it can draw by themselves, as a menu or keyboard that it closes does.
+  bool _isDrawnSince(_PendingTap tap) {
+    final frames = _visualRevision() - tap.inspection.visualRevision;
+    if (!tap.inspection.isInert) return frames != 0;
+    // With those that went down at the same time, and [tap] itself, which may have left the list.
+    final others = _pending.where((other) {
+      return !identical(other, tap) && other.inspection.isInert && other.downAtMs >= tap.downAtMs;
+    });
+    return frames > maxInertPressFrames * (1 + others.length);
   }
 
   /// Holds end in press order, so every earlier press has been decided and the pending presses after [first] are the

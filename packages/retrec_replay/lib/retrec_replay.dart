@@ -3,6 +3,7 @@ library;
 
 export 'src/capture/retrec_capture_stats.dart' show RetrecCaptureStats;
 export 'src/capture/retrec_hide.dart' show RetrecHide, RenderRetrecHide;
+export 'src/capture/retrec_hide_when.dart';
 export 'src/capture/retrec_root.dart' show RetrecRoot, RenderRetrecRoot;
 export 'src/configuration.dart';
 export 'src/network/retrec_api_request.dart';

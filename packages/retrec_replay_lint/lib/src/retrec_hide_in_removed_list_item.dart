@@ -8,7 +8,7 @@ import 'package:analyzer/error/error.dart';
 
 import 'retrec_ast_utils.dart';
 
-/// Reports `AnimatedList` / `SliverAnimatedList` / `AnimatedGrid` `removeItem` calls whose
+/// Reports `AnimatedList` / `SliverAnimatedList` / `AnimatedGrid` `removeItem` and `removeAllItems` calls whose
 /// removed-item builder builds no enabled `RetrecHide` while the list's `itemBuilder` builds one
 /// and the list is not wrapped in an enabled `RetrecHide`.
 class RetrecHideInRemovedListItem extends AnalysisRule {
@@ -24,8 +24,7 @@ class RetrecHideInRemovedListItem extends AnalysisRule {
   static const LintCode code = LintCode(
     ruleName,
     'Build RetrecHide in the removed-item builder too, or hide the whole list.',
-    correctionMessage:
-        'Wrap the widget returned by the removeItem builder in RetrecHide, or wrap the whole list in RetrecHide.',
+    correctionMessage: 'Wrap the widget returned by the removeItem or removeAllItems builder in RetrecHide, or wrap the whole list in RetrecHide.',
     severity: DiagnosticSeverity.ERROR,
   );
 
@@ -142,16 +141,20 @@ class _Visitor extends SimpleAstVisitor<void> {
   final LibraryAstIndex index;
   final List<_HiddenAnimatedList> hiddenLists;
 
+  /// Position of the removed-item builder among the positional arguments.
+  static const Map<String, int> _builderIndex = {'removeItem': 1, 'removeAllItems': 0};
+
   @override
   void visitMethodInvocation(MethodInvocation node) {
-    if (node.methodName.name != 'removeItem') return;
+    final builderIndex = _builderIndex[node.methodName.name];
+    if (builderIndex == null) return;
 
     final args = node.argumentList.arguments;
     final positional = [
       for (final a in args)
         if (a is! NamedArgument) a.argumentExpression,
     ];
-    if (positional.length < 2) return;
+    if (positional.length <= builderIndex) return;
 
     final durationExpr = namedArgument(node.argumentList, 'duration');
     if (durationExpr != null && isZeroDuration(durationExpr)) return;
@@ -161,7 +164,7 @@ class _Visitor extends SimpleAstVisitor<void> {
 
     if (!_matchesHiddenList(node, kind)) return;
 
-    final builderExpr = positional[1];
+    final builderExpr = positional[builderIndex];
     if (!index.containsEnabledRetrecHide(builderExpr)) {
       rule.reportAtNode(node);
     }

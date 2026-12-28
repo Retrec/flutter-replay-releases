@@ -1,4 +1,5 @@
 import 'package:analyzer/analysis_rule/rule_context.dart';
+import 'package:analyzer/dart/analysis/results.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/token.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
@@ -68,7 +69,8 @@ bool isRetrecHideCreation(AstNode node) {
   return true;
 }
 
-/// Evaluates a constant boolean expression when statically known; returns `null` for non-constant expressions.
+/// Evaluates a constant boolean expression when statically known; returns `null` for non-constant expressions and for
+/// constants that depend on the build, such as `kReleaseMode`: the analyzer knows only its own environment.
 bool? evaluateConstantBool(Expression expression) {
   if (expression is ParenthesizedExpression) {
     return evaluateConstantBool(expression.expression);
@@ -98,11 +100,9 @@ bool? evaluateConstantBool(Expression expression) {
     final element = expression.element;
     if (element is PropertyAccessorElement) {
       final variable = element.variable;
-      if (variable.isConst) {
-        return variable.computeConstantValue()?.toBoolValue();
-      }
+      if (variable.isConst) return _constantBool(variable);
     } else if (element is VariableElement && element.isConst) {
-      return element.computeConstantValue()?.toBoolValue();
+      return _constantBool(element);
     }
   }
   if (expression is PrefixedIdentifier || expression is PropertyAccess) {
@@ -110,10 +110,60 @@ bool? evaluateConstantBool(Expression expression) {
         ? expression.element
         : (expression as PropertyAccess).propertyName.element;
     if (element is PropertyAccessorElement && element.variable.isConst) {
-      return element.variable.computeConstantValue()?.toBoolValue();
+      return _constantBool(element.variable);
     }
   }
   return null;
+}
+
+/// Whether [expression] keeps one value while the app runs, also one such as `kDebugMode` that the analyzer cannot know.
+bool isConstantBool(Expression expression) => switch (expression) {
+  ParenthesizedExpression(:final expression) => isConstantBool(expression),
+  BooleanLiteral() => true,
+  PrefixExpression(:final operand) => isConstantBool(operand),
+  BinaryExpression(:final leftOperand, :final rightOperand) =>
+    isConstantBool(leftOperand) && isConstantBool(rightOperand),
+  InstanceCreationExpression(:final isConst) => isConst,
+  Identifier(:final element) => _isConstantVariable(element),
+  PropertyAccess(:final propertyName) => _isConstantVariable(propertyName.element),
+  _ => false,
+};
+
+bool _isConstantVariable(Element? element) {
+  final variable = element is PropertyAccessorElement ? element.variable : element;
+  return variable is VariableElement && variable.isConst;
+}
+
+bool? _constantBool(VariableElement variable) {
+  if (_EnvironmentFinder.dependsOnEnvironment(variable, <VariableElement>{})) return null;
+  return variable.computeConstantValue()?.toBoolValue();
+}
+
+class _EnvironmentFinder extends RecursiveAstVisitor<void> {
+  _EnvironmentFinder(this.visited);
+
+  final Set<VariableElement> visited;
+  bool found = false;
+
+  /// Follows constants, also into other libraries, to a `fromEnvironment` or `hasEnvironment` constructor.
+  static bool dependsOnEnvironment(VariableElement variable, Set<VariableElement> visited) {
+    if (!visited.add(variable)) return false;
+    final finder = _EnvironmentFinder(visited);
+    variable.constantInitializer?.accept(finder);
+    return finder.found;
+  }
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    if (found) return;
+    final element = node.element;
+    if (element is ConstructorElement) {
+      found = element.name == 'fromEnvironment' || element.name == 'hasEnvironment';
+      return;
+    }
+    final variable = element is PropertyAccessorElement ? element.variable : element;
+    if (variable is VariableElement && variable.isConst) found = dependsOnEnvironment(variable, visited);
+  }
 }
 
 /// Returns the named argument expression with [name] from [argumentList], if present.
@@ -137,14 +187,65 @@ NamedArgument? namedArgumentNode(ArgumentList argumentList, String name) {
 }
 
 /// Whether [node] is an enabled `RetrecHide`: `hide` omitted, constant `true`, or non-constant.
-/// Constant `false` is never considered enabled.
+/// Constant `false` is never considered enabled. Nor is a hide with another `hideWhen` than
+/// `RetrecHideWhen.always()`, also one not known here, such as a parameter: it covers glass and protects no private
+/// content.
 bool isEnabledRetrecHide(AstNode node) {
   if (!isRetrecHideCreation(node)) return false;
   final call = asConstructorCall(node)!;
+  if (!_isAlways(namedArgument(call.argumentList, 'hideWhen'))) return false;
   final hideExpr = namedArgument(call.argumentList, 'hide');
   if (hideExpr == null) return true;
   return evaluateConstantBool(hideExpr) != false;
 }
+
+/// Whether [hideWhen] is omitted or known to be `RetrecHideWhen.always()`.
+bool _isAlways(Expression? hideWhen) {
+  if (hideWhen == null) return true;
+  if (hideWhen is ParenthesizedExpression) return _isAlways(hideWhen.expression);
+  if (isTypeOrSubtypeNamed(hideWhen.staticType, 'RetrecHideAlways')) return true;
+  final reference = switch (hideWhen) {
+    Identifier(:final element) => element,
+    PropertyAccess(:final propertyName) => propertyName.element,
+    _ => null,
+  };
+  final variable = reference is PropertyAccessorElement ? reference.variable : reference;
+  if (variable is VariableElement && variable.isConst) {
+    return isTypeOrSubtypeNamed(variable.computeConstantValue()?.type, 'RetrecHideAlways');
+  }
+  final constructor = switch (hideWhen) {
+    InstanceCreationExpression(:final constructorName) => constructorName.name?.name,
+    DotShorthandConstructorInvocation(:final constructorName) => constructorName.name,
+    _ => null,
+  };
+  return constructor == 'always';
+}
+
+/// Whether what is inside [node] is not part of the widget subtree it is written in: a callback that runs on an event,
+/// such as `onPressed`, or a call that opens a route, dialog, sheet or snack bar, such as `showDialog`. Neither returns
+/// a widget. The closure of a `forEach` runs in place and can add widgets to a list.
+bool isOutsideSubtree(AstNode node) {
+  if (_isCallThatOpensElsewhere(node)) return true;
+  final function = switch (node) {
+    FunctionExpression(:final FunctionDeclaration parent) => parent.declaredFragment?.element,
+    final FunctionExpression closure => closure.declaredFragment?.element,
+    final MethodDeclaration method => method.declaredFragment?.element,
+    _ => null,
+  };
+  if (function == null || !_returnsNoWidget(function.returnType)) return false;
+  final call = node.parent?.parent;
+  return !(node.parent is ArgumentList && call is MethodInvocation && call.methodName.name == 'forEach');
+}
+
+bool _buildsWidget(DartType? type) => type is FunctionType && isTypeOrSubtypeNamed(type.returnType, 'Widget');
+
+bool _isCallThatOpensElsewhere(AstNode node) => node is MethodInvocation && _opensElsewhere(node.staticType);
+
+bool _returnsNoWidget(DartType? type) => type is VoidType || (type?.isDartCoreNull ?? false) || _opensElsewhere(type);
+
+bool _opensElsewhere(DartType? type) =>
+    type != null &&
+    (type.isDartAsyncFuture || type.isDartAsyncFutureOr || isTypeOrSubtypeNamed(type, 'ScaffoldFeatureController'));
 
 /// Whether [expression] is statically known to be `Duration.zero` or `Duration(microseconds: 0)` etc.
 bool isZeroDuration(Expression expression) {
@@ -219,16 +320,22 @@ class _IdentifierCollector extends RecursiveAstVisitor<void> {
 /// follow helper methods, getters, local variables, and same-library widget classes up to
 /// [maxResolutionDepth] calls deep, while stopping cleanly at compiled packages.
 final class LibraryAstIndex {
-  LibraryAstIndex(RuleContext context) : units = [for (final u in context.allUnits) u.unit] {
+  /// The index of the library in [context]. All rules that check one library share it.
+  factory LibraryAstIndex(RuleContext context) => _shared[context] ??= LibraryAstIndex._(context);
+
+  LibraryAstIndex._(RuleContext context) : units = [for (final u in context.allUnits) u.unit] {
     for (final unit in units) {
       unit.accept(_IndexBuilder(this));
     }
   }
 
+  static final Expando<LibraryAstIndex> _shared = Expando<LibraryAstIndex>();
+
   final List<CompilationUnit> units;
   final Map<Element, AstNode> _declarations = <Element, AstNode>{};
   final Map<ClassElement, List<MethodDeclaration>> _widgetBuildMethods = <ClassElement, List<MethodDeclaration>>{};
   final Map<Element, List<AstNode>> _callSites = <Element, List<AstNode>>{};
+  final Map<ClassElement, bool> _hidesItselfInOtherFile = <ClassElement, bool>{};
   bool? _hasEnabledHideInLibrary;
 
   /// Whether any unit in this library constructs an enabled `RetrecHide`.
@@ -245,31 +352,53 @@ final class LibraryAstIndex {
 
   /// Whether [subtree] builds an enabled `RetrecHide`, following local variables, same-library
   /// functions/methods/getters, and same-library `StatelessWidget`/`StatefulWidget` classes
-  /// up to [maxResolutionDepth] calls deep.
-  bool containsEnabledRetrecHide(AstNode? subtree, {int depth = 0, Map<AstNode, int>? visited}) {
+  /// up to [maxResolutionDepth] calls deep. Leaves out what is [isOutsideSubtree] and the named arguments that
+  /// [isSkipped] accepts.
+  bool containsEnabledRetrecHide(
+    AstNode? subtree, {
+    int depth = 0,
+    Map<AstNode, int>? visited,
+    bool Function(NamedArgument argument)? isSkipped,
+  }) {
     if (subtree == null) return false;
     final seen = visited ?? <AstNode, int>{};
     if (!markVisited(seen, subtree, depth)) return false;
-    final finder = _SubtreeHideFinder(this, depth, seen);
+    final finder = _SubtreeHideFinder(this, depth, seen, isSkipped);
     subtree.accept(finder);
     return finder.found;
   }
 
   /// Whether [node] has an enabled `RetrecHide` ancestor in the same build method/function, or
   /// in resolvable callers (helper method calls or same-library widget instantiations) up to
-  /// [maxResolutionDepth] levels deep.
-  bool hasEnabledRetrecHideAncestor(AstNode node, {int depth = 0, Map<AstNode, int>? visited}) {
+  /// [maxResolutionDepth] levels deep. The walk ends at a node that [isOutsideSubtree]. With
+  /// [isThroughCallbacks] it ends only where it leaves the builder of a route or dialog, such as that of `showDialog`.
+  bool hasEnabledRetrecHideAncestor(
+    AstNode node, {
+    int depth = 0,
+    Map<AstNode, int>? visited,
+    bool isThroughCallbacks = false,
+  }) {
     final seen = visited ?? <AstNode, int>{};
     if (!markVisited(seen, node, depth)) return false;
 
+    // A tear-off, such as `builder: _buildPage`, is itself the builder.
+    var isInBuilder = node is Expression && _buildsWidget(node.staticType);
     AstNode? current = node.parent;
     while (current != null) {
       if (isEnabledRetrecHide(current)) {
         return true;
       }
+      final isOutside = isOutsideSubtree(current);
+      if (isOutside && (!isThroughCallbacks || (isInBuilder && current is MethodInvocation))) return false;
+      if (current is FunctionExpression) isInBuilder = _buildsWidget(current.staticType);
       if (current is VariableDeclaration) {
         for (final ref in localVariableReferences(current)) {
-          if (hasEnabledRetrecHideAncestor(ref, depth: depth + 1, visited: seen)) {
+          if (hasEnabledRetrecHideAncestor(
+            ref,
+            depth: depth + 1,
+            visited: seen,
+            isThroughCallbacks: isThroughCallbacks,
+          )) {
             return true;
           }
         }
@@ -283,7 +412,7 @@ final class LibraryAstIndex {
     if (depth >= maxResolutionDepth || current == null) return false;
 
     for (final site in callerSitesForEnclosing(current)) {
-      if (hasEnabledRetrecHideAncestor(site, depth: depth + 1, visited: seen)) {
+      if (hasEnabledRetrecHideAncestor(site, depth: depth + 1, visited: seen, isThroughCallbacks: isThroughCallbacks)) {
         return true;
       }
     }
@@ -369,6 +498,35 @@ final class LibraryAstIndex {
     return _widgetBuildMethods[element];
   }
 
+  /// Whether [widget], declared in another library of the same package, builds a `RetrecHide` itself. That library is only
+  /// parsed, so just its own `build` methods are searched, by name.
+  bool hidesItselfInOtherFile(ClassElement widget) => _hidesItselfInOtherFile[widget] ??= _findHideInOtherFile(widget);
+
+  bool _findHideInOtherFile(ClassElement widget) {
+    final library = units.firstOrNull?.declaredFragment?.element;
+    final other = widget.library;
+    if (library == null || other == library || !isTypeOrSubtypeNamed(widget.thisType, 'Widget')) return false;
+    final isSamePackage =
+        other.uri.isScheme('package') &&
+        library.uri.isScheme('package') &&
+        other.uri.pathSegments.first == library.uri.pathSegments.first;
+    if (!isSamePackage) return false;
+    final parsed = other.session.getParsedLibraryByElement(other);
+    if (parsed is! ParsedLibraryResult) return false;
+    for (final unit in parsed.units) {
+      for (final declaration in unit.unit.declarations.whereType<ClassDeclaration>()) {
+        final stateArguments = declaration.extendsClause?.superclass.typeArguments?.arguments;
+        final isWidget = declaration.namePart.typeName.lexeme == widget.name;
+        final isState = stateArguments?.any((type) => type is NamedType && type.name.lexeme == widget.name) ?? false;
+        if (!isWidget && !isState) continue;
+        final finder = _ParsedHideFinder();
+        _IndexBuilder._findBuildMethod(declaration)?.body.accept(finder);
+        if (finder.found) return true;
+      }
+    }
+    return false;
+  }
+
   /// The widget class of a `State<T>`, also one that extends it through a base class such as Riverpod's `ConsumerState`.
   /// `null` for a generic base class itself, whose `T` is a type parameter.
   static ClassElement? _widgetClassForState(ClassElement stateClass) {
@@ -380,6 +538,48 @@ final class LibraryAstIndex {
       return widget is ClassElement ? widget : null;
     }
     return null;
+  }
+}
+
+/// Finds an enabled `RetrecHide` in unresolved code, where a constructor without `const` or `new` is a method invocation.
+class _ParsedHideFinder extends RecursiveAstVisitor<void> {
+  static final _always = RegExp(r'^(?:const )?(?:(?:RetrecHideWhen)?\.always|RetrecHideAlways)\(\)$');
+  static final RegExp _eventName = RegExp('^on[A-Z]');
+
+  bool found = false;
+
+  /// Without types, only the name of `onPressed` tells that its hide is in another route or dialog.
+  @override
+  void visitNamedArgument(NamedArgument node) {
+    if (!_eventName.hasMatch(node.name.lexeme)) super.visitNamedArgument(node);
+  }
+
+  /// A local function that returns no widget is a callback, such as `void open() => showDialog(...)`.
+  @override
+  void visitFunctionDeclaration(FunctionDeclaration node) {
+    final type = node.returnType;
+    if (type is NamedType && const {'void', 'Future', 'FutureOr'}.contains(type.name.lexeme)) return;
+    super.visitFunctionDeclaration(node);
+  }
+
+  void _check(String name, ArgumentList arguments) {
+    if (name != 'RetrecHide') return;
+    final hide = namedArgument(arguments, 'hide');
+    if (hide is BooleanLiteral && !hide.value) return;
+    final hideWhen = namedArgument(arguments, 'hideWhen');
+    if (hideWhen == null || _always.hasMatch(hideWhen.toSource())) found = true;
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    _check(node.constructorName.type.name.lexeme, node.argumentList);
+    super.visitInstanceCreationExpression(node);
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    _check(node.methodName.name, node.argumentList);
+    super.visitMethodInvocation(node);
   }
 }
 
@@ -454,12 +654,25 @@ class _LocalVarValueFinder extends RecursiveAstVisitor<void> {
 }
 
 class _SubtreeHideFinder extends RecursiveAstVisitor<void> {
-  _SubtreeHideFinder(this.index, this.depth, this.visited);
+  _SubtreeHideFinder(this.index, this.depth, this.visited, this.isSkipped);
 
   final LibraryAstIndex index;
   final int depth;
   final Map<AstNode, int> visited;
+  final bool Function(NamedArgument argument)? isSkipped;
   bool found = false;
+
+  @override
+  void visitFunctionExpression(FunctionExpression node) {
+    if (found || isOutsideSubtree(node)) return;
+    super.visitFunctionExpression(node);
+  }
+
+  @override
+  void visitNamedArgument(NamedArgument node) {
+    if (found || (isSkipped?.call(node) ?? false)) return;
+    super.visitNamedArgument(node);
+  }
 
   void _checkConstructorBuild(DartType? type) {
     if (found || depth >= maxResolutionDepth) return;
@@ -467,11 +680,13 @@ class _SubtreeHideFinder extends RecursiveAstVisitor<void> {
       final builds = index.buildMethodsFor(type.element as ClassElement);
       if (builds != null) {
         for (final build in builds) {
-          if (index.containsEnabledRetrecHide(build.body, depth: depth + 1, visited: visited)) {
+          if (index.containsEnabledRetrecHide(build.body, depth: depth + 1, visited: visited, isSkipped: isSkipped)) {
             found = true;
             return;
           }
         }
+      } else if (index.hidesItselfInOtherFile(type.element as ClassElement)) {
+        found = true;
       }
     }
   }
@@ -505,6 +720,7 @@ class _SubtreeHideFinder extends RecursiveAstVisitor<void> {
       found = true;
       return;
     }
+    if (isOutsideSubtree(node)) return;
     super.visitMethodInvocation(node);
     if (found || depth >= maxResolutionDepth) return;
     final call = asConstructorCall(node);
@@ -513,7 +729,8 @@ class _SubtreeHideFinder extends RecursiveAstVisitor<void> {
       return;
     }
     final decl = index.declarationFor(node.methodName.element);
-    if (decl != null && index.containsEnabledRetrecHide(decl, depth: depth + 1, visited: visited)) {
+    if (decl != null &&
+        index.containsEnabledRetrecHide(decl, depth: depth + 1, visited: visited, isSkipped: isSkipped)) {
       found = true;
     }
   }
@@ -526,9 +743,10 @@ class _SubtreeHideFinder extends RecursiveAstVisitor<void> {
     if (depth >= maxResolutionDepth) return;
 
     final element = node.element;
+    if (element is ExecutableElement && _returnsNoWidget(element.returnType)) return;
     if (element is LocalVariableElement) {
       for (final value in index.localVariableValues(node)) {
-        if (index.containsEnabledRetrecHide(value, depth: depth + 1, visited: visited)) {
+        if (index.containsEnabledRetrecHide(value, depth: depth + 1, visited: visited, isSkipped: isSkipped)) {
           found = true;
           return;
         }
@@ -536,7 +754,8 @@ class _SubtreeHideFinder extends RecursiveAstVisitor<void> {
       return;
     }
     final decl = index.declarationFor(element);
-    if (decl != null && index.containsEnabledRetrecHide(decl, depth: depth + 1, visited: visited)) {
+    if (decl != null &&
+        index.containsEnabledRetrecHide(decl, depth: depth + 1, visited: visited, isSkipped: isSkipped)) {
       found = true;
     }
   }

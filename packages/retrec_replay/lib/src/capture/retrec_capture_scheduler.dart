@@ -17,7 +17,9 @@ import 'retrec_capture_stats.dart';
 import 'retrec_frame_message.dart';
 import 'retrec_hidden_layers.dart';
 import 'retrec_hide.dart' show hideMaskRevision;
-import 'retrec_mask_history.dart';
+import 'retrec_layer_geometry.dart';
+import 'retrec_live_texture_guard.dart';
+import 'retrec_processor_count.dart';
 import 'retrec_root.dart';
 import 'retrec_scene_masker.dart';
 import 'service/comparison/retrec_frame_comparison_service.dart';
@@ -31,11 +33,9 @@ import 'service/wait/retrec_native_reply_wait.dart';
 /// the old pixels. Code that runs earlier in the frame (persistent callbacks registered before Retrec's, disposals) may
 /// still change it: explicit hides cover both the painted and current settings,
 /// and snapshot images are recognised from the painted layer tree (`collectHiddenLayers`), not from their controller.
-/// During read-back and the native unchanged-frame probe, [RetrecMaskHistory] tracks moving masks. A change to
-/// the hide policy discards the frame. Known motion adds a final mask to the returned pixels before sending. The
-/// scheduler watches a frame eligible for reuse until native answers and samples it again at the answer.
-/// A sampling error before handoff fails the capture. After handoff, an error or change prevents reuse for
-/// comparison and requests a fresh capture at the next eligible slot.
+/// The image is fixed then, with everything hidden in that frame already black, so later changes of a hide do not
+/// matter: it shows what was public in its frame. Live textures are the exception ([RetrecLiveTextureGuard]): a hide
+/// that turns on over one before the image is sent drops it.
 ///
 /// Nothing is captured before the engine rasterized its first frame: Impeller's OpenGL ES backend can fault on an image
 /// snapshot taken that early (a new engine attaching to a running capture after an in-process relaunch).
@@ -46,10 +46,9 @@ import 'service/wait/retrec_native_reply_wait.dart';
 /// and the encoder's pause), and a capture happens at most once per native frame interval (1 / target rate). Busy,
 /// rejected and failed captures keep the frame dirty. When a capture is due and no frame is coming (native asked, a
 /// ready signal arrived after the last frame, the last change came inside the interval), the scheduler asks for a
-/// frame. A capture discarded for privacy alone, whose attempt took at most a quarter of the interval, is retried in
-/// the next composited frame without waiting the interval, at most [maxPrivacyRetries] times after each capture that
-/// is no retry, so an interval holds at most three attempts. A block, pause, surface loss, stop, new run, geometry
-/// change or memory pressure revokes a pending retry.
+/// frame. A capture dropped for privacy is taken again 200 ms later, or later if captures are slow. Every attempt, also a
+/// dropped one, counts towards the processor time that captures may take, and the next one waits for it
+/// ([RetrecCaptureBackoffService]).
 ///
 /// A capture whose pixels (byte for byte) and header (every field except `timePassedMs`) equal the last frame native
 /// accepted is not sent: it goes out as an "unchanged" health message and, while the capture remains valid, counts as
@@ -72,7 +71,7 @@ import 'service/wait/retrec_native_reply_wait.dart';
 /// send; after a successful send, the deadline stops forcing captures until another skip. Whether native stores it is
 /// native's side. Only a read-back buffer of at most 768 x 1024 x 4 bytes is retained for the comparison (a larger root
 /// is always sent), until it is forgotten, the capture stops, the app pauses, the surface is lost, the root is
-/// detached or replaced, or the next frame or tick after a hide policy change.
+/// or detached or replaced.
 ///
 /// Between captures (nothing changed, a change waiting for the interval, the app paused) a cheap "unchanged" health
 /// message goes out every [healthInterval]: native counts the producer healthy for 4 s plus one capture interval after
@@ -103,7 +102,7 @@ final class RetrecCaptureScheduler {
   final RetrecCaptureTransport _transport;
   final RetrecFailureReporter _failures;
   final RetrecCaptureStats stats = RetrecCaptureStats();
-  final RetrecCaptureBackoffService _backoff = RetrecCaptureBackoffService();
+  final RetrecCaptureBackoffService _backoff = RetrecCaptureBackoffService(processorCount: retrecProcessorCount);
   final RetrecFrameComparisonService _comparison = RetrecFrameComparisonService();
   final Stopwatch _clock = Stopwatch()..start();
 
@@ -147,7 +146,6 @@ final class RetrecCaptureScheduler {
     if (value == _captureRun) return;
     _captureRun = value;
     _retireRun();
-    _pendingMasks = null;
     _backoff.resetNativeRejections();
     _isNativeReady = true;
     _needsCapture = true;
@@ -174,25 +172,11 @@ final class RetrecCaptureScheduler {
   /// Invalidates pending read-back even when a pause or surface loss has already ended.
   int _captureRevision = 0;
 
-  /// The revision only grows, so the capture in flight can no longer be sent or retained: its masks are not sampled
-  /// again. Native's geometry revision can return to an earlier value, so a geometry change keeps them sampled. A
-  /// pending privacy retry is revoked.
+  /// The revision only grows, so the capture in flight can no longer be sent or retained.
   void _retireCaptureRevision() {
     _captureRevision++;
-    _pendingMasks = null;
-    _backoff.revokePrivacyRetry();
-  }
-
-  /// Early retries after a capture discarded for privacy, per capture that is no retry.
-  static const int maxPrivacyRetries = RetrecCaptureBackoffService.maxPrivacyRetries;
-
-  /// Lets the next composited frame retry a capture discarded for privacy instead of waiting a capture interval, if the
-  /// budget allows and the discarded attempt took at most a quarter of the interval. That attempt waited an interval
-  /// after the last send, or retried one that did, so sent frames stay an interval apart.
-  void _grantPrivacyRetry(Duration startedAt) {
-    final targetFps = _targetFps;
-    if (targetFps == null) return;
-    _backoff.grantPrivacyRetry(startedAt: startedAt, now: now(), captureInterval: _captureInterval(targetFps));
+    _pendingTextures = null;
+    _workStartedAt = null;
   }
 
   /// Native view geometry revision; after it changes, only a frame produced afterwards may be captured.
@@ -202,15 +186,17 @@ final class RetrecCaptureScheduler {
 
   /// The wait for native's reply to the capture or health message in flight; [_retireRun] ends it.
   RetrecNativeReplyWait<Object>? _nativeWait;
-  RetrecMaskHistory? _pendingMasks;
 
-  /// Failure of an intervening frame's mask check ([_samplePending]). Cleared when its capture ends.
-  _SampleFault? _sampleFault;
+  /// Watches the live textures of the capture in flight until it is sent.
+  RetrecLiveTextureGuard? _pendingTextures;
 
-  bool _hasSampleFault(RetrecMaskHistory masks) => identical(_sampleFault?.masks, masks);
+  /// Asks for a frame when a dropped capture may be taken again: a static screen produces none.
+  Timer? _retryTimer;
 
-  /// Whether the capture in flight was handed to native; its [_pendingMasks] then only decide whether it is retained.
-  bool _isAwaitingReply = false;
+  /// When the attempt in flight started, until its work is counted ([_recordWork]). Null once
+  /// the attempt is retired: a pause can hold its pixels for minutes, which is no work.
+  Duration? _workStartedAt;
+
   bool _isSurfaceLive = false;
   bool _isPaused = false;
   bool _isBlocked = false;
@@ -224,7 +210,8 @@ final class RetrecCaptureScheduler {
     _runId++;
     _nativeWait?.retire();
     _nativeWait = null;
-    _backoff.revokePrivacyRetry();
+    _pendingTextures = null;
+    _workStartedAt = null;
   }
 
   /// The platform's memory pressure hint. Flutter's Android embedding forwards every `onTrimMemory` level from
@@ -282,14 +269,6 @@ final class RetrecCaptureScheduler {
     }
   }
 
-  /// Native holds what it accepted. Dart's copy only serves the comparison of a capture under the same explicit hide
-  /// policy, so any explicit hide change since it was retained (in either direction, which advances [hideMaskRevision])
-  /// drops it at the next frame or tick, before native readiness, throttling or a capture in flight are considered:
-  /// native may not be ready for a long time. Readiness, pacing, health messages and what was already sent stay as they
-  /// are; the next capture is sent. Derived policies (platform views, wide masks, links) can change without advancing
-  /// that revision, so this check does not cover them.
-  void _dropStaleAcceptedFrame() => _comparison.dropIfPolicyChanged(hideMaskRevision);
-
   /// Whether native currently asks for captures and they are not [isBlocked].
   bool get isCapturing => _targetFps != null && !_isBlocked;
 
@@ -339,14 +318,8 @@ final class RetrecCaptureScheduler {
     try {
       _frameCount++;
       _revokeHealthIfHidden();
-      _dropStaleAcceptedFrame();
       final root = _root;
-      final pending = _pendingMasks;
-      if (root != null && pending != null && isCapturing && !_isPaused && _isSurfaceLive) {
-        final walk = Stopwatch()..start();
-        _samplePending(root, pending);
-        stats.recordPendingWalk(walk.elapsed);
-      }
+      if (root != null) _pendingTextures?.check(root);
       if (root == null || !_isCaptureDue(root)) return;
       _invalidatedAtFrame = null;
       unawaited(_captureFrame(root, now()));
@@ -357,46 +330,25 @@ final class RetrecCaptureScheduler {
     }
   }
 
-  /// Samples masks on each frame produced while a capture is pending, and resolves the frame's policy: only these
-  /// frames walk the trees again, never the checks after a wait, since layers change only in a frame. A throwing
-  /// transform or layer walk leaves a gap in the history, so sampling stops. On resumption a current, unsent capture
-  /// gets one mask validation failure notice and a paced retry. Retired attempts are simply invalidated. After handoff
-  /// a fault prevents comparison and requests a paced retry. Native's result, health and readiness stand. Allocation
-  /// failures go to the frame callback's handler.
-  void _samplePending(RenderRetrecRoot root, RetrecMaskHistory pending) {
-    try {
-      pending.sample(root);
-      // After the handoff, movement alone already keeps the frame out of the comparison.
-      if (!_isAwaitingReply || !pending.moved) {
-        pending.checkDerivedPolicy(() => resolvePendingPolicy(root, pending));
-      }
-    } on OutOfMemoryError {
-      rethrow;
-    } catch (error, stack) {
-      _pendingMasks = null;
-      _sampleFault = (masks: pending, error: error, stack: stack);
-      if (_isAwaitingReply) _failures.reportFailure('capture: retention check', error, stack);
-      return;
-    }
-    if (pending.invalid || (_isAwaitingReply && pending.moved)) _pendingMasks = null;
-  }
-
   /// Whether the last composited frame may be captured now.
   bool _isCaptureDue(RenderRetrecRoot root) {
     final targetFps = _targetFps;
     if (_isInFlight || _isPaused || _isBlocked || targetFps == null || !_isNativeReady) return false;
-    if (_backoff.isBackedOff(now().inMicroseconds)) return false;
+    final time = now();
+    if (_backoff.isBackedOff(time.inMicroseconds)) return false;
     if (!root.attached || !root.hasSize || !_isSurfaceLive || !isFirstFrameRasterized()) return false;
     if (!_isRootCapturable) return false;
     final isDirty =
         _needsCapture ||
         _hasLiveTextures ||
         _frameCount != _capturedFrame ||
-        _comparison.isRefreshDue(now(), unchangedRefreshInterval);
+        _comparison.isRefreshDue(time, unchangedRefreshInterval);
     if (!isDirty) return false;
-    final lastCaptureAt = _lastCaptureAt;
-    final isThrottled =
-        !_backoff.isPrivacyRetryGranted && lastCaptureAt != null && now() - lastCaptureAt < _captureInterval(targetFps);
+    final isThrottled = _backoff.isThrottled(
+      time,
+      lastStartedAt: _lastCaptureAt,
+      interval: _captureInterval(targetFps),
+    );
     final invalidatedAtFrame = _invalidatedAtFrame;
     final isAwaitingFrame = invalidatedAtFrame != null && _frameCount <= invalidatedAtFrame;
     return !isThrottled && !isAwaitingFrame;
@@ -463,6 +415,7 @@ final class RetrecCaptureScheduler {
     _retireRun();
     _backoff.resetNativeRejections();
     _lastCaptureAt = null;
+    _backoff.clearRetry();
     _needsCapture = true;
     _isNativeReady = true;
     _isLastCaptureAccepted = false;
@@ -470,16 +423,16 @@ final class RetrecCaptureScheduler {
 
   void stop() {
     _retireRun();
-    _pendingMasks = null;
     _targetFps = null;
     _timer?.cancel();
     _timer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _comparison.clearRun();
   }
 
   /// Native geometry changed: frames captured for the old geometry are rejected, so wait for (and request) a new frame.
   void invalidate(int geometryRevision) {
-    _backoff.revokePrivacyRetry();
     _backoff.resetNativeRejections();
     _geometryRevision = geometryRevision;
     _needsCapture = true;
@@ -490,11 +443,8 @@ final class RetrecCaptureScheduler {
     SchedulerBinding.instance.scheduleFrame();
   }
 
-  /// Geometry revision reported by attach. A capture started by native during attach may already have a pending retry.
-  set geometryRevision(int value) {
-    _geometryRevision = value;
-    _backoff.revokePrivacyRetry();
-  }
+  /// Geometry revision reported by attach.
+  set geometryRevision(int value) => _geometryRevision = value;
 
   /// Native finished the previous frame.
   void onNativeReady() {
@@ -547,7 +497,6 @@ final class RetrecCaptureScheduler {
   /// views" in the background). Public for tests and benchmarks.
   Future<void> tick() async {
     try {
-      _dropStaleAcceptedFrame();
       if (_isInFlight || _isBlocked || _targetFps == null) return;
       final root = _root;
       if (root == null || !root.attached || !root.hasSize) return;
@@ -572,30 +521,25 @@ final class RetrecCaptureScheduler {
   /// signal during read-back or the unchanged probe released an earlier frame. A signal after the handoff, also one
   /// that arrives (on another channel) before the frame reply, means this frame is already done, so it is kept.
   Future<void> _captureFrame(RenderRetrecRoot root, Duration now) async {
-    RetrecMaskHistory? masks;
     _isInFlight = true;
-    // A retry counts against the budget of the capture it retries; any other capture starts a new budget.
-    if (_backoff.consumeAttemptStart()) stats.privacyRetries++;
+    _backoff.clearRetry();
+    _workStartedAt = now;
     _lastCaptureAt = now;
     _lastHealthAt = now;
     final runId = _runId;
     final captureRevision = _captureRevision;
-    final geometryRevision = _geometryRevision;
     try {
-      masks = RetrecMaskHistory();
       final frame = _frameCount;
-      final outcome = await _capture(root, runId, now, frame, masks);
+      final outcome = await _capture(root, runId, now, frame);
       if (runId != _runId) return;
       // A capture dropped on purpose (pause, surface or geometry change) keeps the health of the last one; only a
       // capture that was taken and failed revokes it.
       if (outcome case RetrecCaptureOutcome.invalidated || RetrecCaptureOutcome.privacyDiscarded) {
-        // The masks may have changed again since _capture decided to discard the image.
         if (outcome == RetrecCaptureOutcome.privacyDiscarded) {
           stats.privacyDiscards++;
-          // Only a discard for privacy alone retries early: nothing else retired the capture meanwhile.
-          if (captureRevision == _captureRevision && geometryRevision == _geometryRevision && frame > _revokedAtFrame) {
-            _grantPrivacyRetry(now);
-          }
+          _recordWork();
+          _retryTimer?.cancel();
+          _retryTimer = Timer(_backoff.scheduleRetry(this.now()), _requestFrameIfDue);
         }
         _needsCapture = true;
         _isNativeReady = true;
@@ -638,22 +582,34 @@ final class RetrecCaptureScheduler {
       _isNativeReady = true;
       _isLastCaptureAccepted = false;
     } finally {
-      final isSampleFaulted = masks != null && _hasSampleFault(masks);
-      _pendingMasks = null;
-      _sampleFault = null;
-      _isAwaitingReply = false;
+      _pendingTextures = null;
       _isInFlight = false;
+      _recordWork();
       if (runId != _runId) {
         // The retired run's capture ended early; a capture of the new run that is due need not wait for the timer.
         _requestFrameIfDue();
-      } else if (masks != null &&
-          (masks.invalid || masks.moved || isSampleFaulted || captureRevision != _captureRevision)) {
-        // A submitted frame still consumes native readiness. Never reuse its pixels after a change or a failed sample.
-        // A retired capture revision stopped sampling, so it counts as a change.
+      } else if (captureRevision != _captureRevision) {
+        // A submitted frame still consumes native readiness. Never reuse its pixels after a change.
         _comparison.dropAcceptedFrame();
         _needsCapture = true;
         _requestFrameIfDue();
       }
+    }
+  }
+
+  /// Counts the attempt's work once, when its pixels are ready to send or it ended before that. Waiting for native is no
+  /// work here: native paces its own ([onNativeReady]).
+  void _recordWork() {
+    final startedAt = _workStartedAt;
+    if (startedAt == null) return;
+    _workStartedAt = null;
+    try {
+      final time = now();
+      _backoff.recordWork(time - startedAt, time);
+    } on OutOfMemoryError {
+      stats.outOfMemoryErrors++;
+    } catch (_) {
+      // Pacing only: a failing clock must not replace the capture's own outcome.
     }
   }
 
@@ -689,22 +645,17 @@ final class RetrecCaptureScheduler {
   }
 
   /// A failing stage (scene, read-back, mask validation, compare, encode, frame channel) is reported under its own
-  /// reason and rejects the capture: the frame stays dirty and native ready. A sample that threw in a frame produced
-  /// before the handoff ([_samplePending]) fails the mask validation when the capture resumes. A failure or a frame
+  /// reason and rejects the capture: the frame stays dirty and native ready. A failure or a frame
   /// reply timeout of a capture that is still current, or a probe timeout of one whose pixels are still usable, is
   /// also notified, at most once per capture.
-  Future<RetrecCaptureOutcome> _capture(
-    RenderRetrecRoot root,
-    int runId,
-    Duration startedAt,
-    int frame,
-    RetrecMaskHistory masks,
-  ) async {
+  Future<RetrecCaptureOutcome> _capture(RenderRetrecRoot root, int runId, Duration startedAt, int frame) async {
     var stage = RetrecCaptureStage.scene;
     // The image belongs to the geometry of this moment; it is dropped if the geometry changes before it is sent.
     final geometryRevision = _geometryRevision;
     final captureRevision = _captureRevision;
+    final hideRevision = hideMaskRevision;
     final run = captureRun;
+    RetrecLiveTextureGuard? textures;
     // Whether nothing retired or changed this capture since it started: a new run or a stop, a pause, a block, a
     // surface, geometry or root change, or anything else that bumps the capture revision (memory pressure included).
     bool isCurrent() =>
@@ -728,19 +679,9 @@ final class RetrecCaptureScheduler {
       if (isCurrent()) _notifyCaptureFailure(reason, geometryRevision: geometryRevision, run: run);
     }
 
-    // At each resumption before the handoff: rethrows what a sample of a frame produced meanwhile threw, with its
-    // stack, so that a capture still current fails as if its own mask validation had thrown it. A capture retired or
-    // changed since then is invalidated by the checks that follow.
-    void throwSampleFault() {
-      final fault = _sampleFault;
-      if (fault == null || !identical(fault.masks, masks) || !isCurrent()) return;
-      stage = RetrecCaptureStage.maskValidation;
-      Error.throwWithStackTrace(fault.error, fault.stack);
-    }
-
     // Record the cause at the check that drops the image. Timeouts and retirements return invalidated directly.
     RetrecCaptureOutcome discarded() =>
-        masks.invalid ? RetrecCaptureOutcome.privacyDiscarded : RetrecCaptureOutcome.invalidated;
+        (textures?.isExposed ?? false) ? RetrecCaptureOutcome.privacyDiscarded : RetrecCaptureOutcome.invalidated;
 
     try {
       final total = Stopwatch()..start();
@@ -763,18 +704,17 @@ final class RetrecCaptureScheduler {
 
       final walk = Stopwatch()..start();
       final readback = Stopwatch();
-      // The first sample relies on the links and omitted followers that the walk registers.
-      final hidden = collectHiddenLayers(root, history: masks);
-      masks
-        ..sample(root, origin: origin, sceneMasks: hidden.masks)
-        ..watchWideMasks(root, hidden.wideBoundaries, origin: origin);
-      if (masks.invalid) return RetrecCaptureOutcome.privacyDiscarded;
+      final hidden = collectHiddenLayers(root);
+      if (hidden.isDetachedHidePainted) return RetrecCaptureOutcome.privacyDiscarded;
+      final blackConditionals = resolveBlackConditionals(root, hidden);
       // App code run by the walk (a controller getter) may already have retired this capture for good: both only grow,
       // so it is dropped before its scene and read-back.
       if (runId != _runId || captureRevision != _captureRevision) return RetrecCaptureOutcome.invalidated;
-      _pendingMasks = masks;
       final hiddenCount = hidden.masks.length;
-      final masked = RetrecSceneMasker(hidden).build(root.captureLayer, pixelRatio, imageWidth, imageHeight);
+      final masked = RetrecSceneMasker(
+        hidden,
+        blackConditionals: blackConditionals,
+      ).build(root.captureLayer, pixelRatio, imageWidth, imageHeight);
       switch (masked) {
         case RetrecMaskedSceneNotPainted():
           return RetrecCaptureOutcome.failed;
@@ -784,30 +724,24 @@ final class RetrecCaptureScheduler {
           notifyFailure(RetrecCaptureFailureReason.sceneRejected);
           return RetrecCaptureOutcome.failed;
         case RetrecMaskedSceneStaleFollower(:final layer):
-          // No failure: its follower repaints in the next frame, which a privacy retry captures.
+          // No failure: its follower repaints in the next frame, which the retry captures.
           hidden.repaintStaleFollower(layer);
-          masks.discard();
           return RetrecCaptureOutcome.privacyDiscarded;
         case RetrecMaskedImage():
-          _hasLiveTextures = masked.hasLiveTextures;
-          if (masked.hasBackdropFilter) masks.requireStationaryMasks();
-          // Frames produced meanwhile locate these by view id (resolvePendingPolicy); the first sample cannot see them.
-          // An attempt already invalid (one view id drawn twice) skips its read-back. The image is disposed here only
-          // if it goes no further; otherwise the read-back disposes it.
-          var isWatched = false;
-          try {
-            masks.watchPlatformViews(root, masked.platformViews, origin: origin);
-            isWatched = !masks.invalid;
-          } finally {
-            if (!isWatched) masked.image.dispose();
+          final textureIds = masked.liveTextureIds;
+          _hasLiveTextures = textureIds.isNotEmpty;
+          if (_hasLiveTextures) {
+            try {
+              _pendingTextures = textures = RetrecLiveTextureGuard(textureIds, hidden, hideRevision, root);
+            } catch (_) {
+              masked.image.dispose();
+              rethrow;
+            }
           }
-          if (!isWatched) return RetrecCaptureOutcome.privacyDiscarded;
-          break;
       }
-      // The walk includes registering the platform views; the early returns above record no stats.
       walk.stop();
-      // A mask change, or anything that retired or changed this capture since it started (see isCurrent).
-      bool isInvalidated() => masks.invalid || !isCurrent();
+      // A hide over a live texture, or anything that retired or changed this capture since it started (see isCurrent).
+      bool isInvalidated() => (textures?.isExposed ?? false) || !isCurrent();
 
       stage = RetrecCaptureStage.readback;
       final image = masked.image;
@@ -820,8 +754,6 @@ final class RetrecCaptureScheduler {
       } catch (_) {
         // A retired surface can fail its outstanding request. Only an active read-back failure
         // suggests an allocation problem. Explicit OOM notifications always apply process-wide.
-        // A sample that failed during the read-back came first and is the capture's one failure.
-        throwSampleFault();
         if (isInvalidated()) return discarded();
         // Before the backoff, whose revision bump would make this capture look changed.
         notifyFailure(RetrecCaptureFailureReason.readback);
@@ -831,16 +763,11 @@ final class RetrecCaptureScheduler {
         image.dispose();
       }
       readback.stop();
-      // Include post-frame changes that did not produce another composited frame.
-      bool canUsePixels() {
-        stage = RetrecCaptureStage.maskValidation;
-        throwSampleFault();
-        if (isInvalidated()) return false;
-        masks.sample(root);
-        return !isInvalidated();
-      }
-
-      if (!canUsePixels()) return discarded();
+      // The textures' content is fixed now. Include a hide that turned on without another frame.
+      stage = RetrecCaptureStage.maskValidation;
+      _pendingTextures = null;
+      if (isCurrent()) textures?.check(root);
+      if (isInvalidated()) return discarded();
       if (pixels == null || pixels.lengthInBytes != imageWidth * imageHeight * 4) {
         notifyFailure(RetrecCaptureFailureReason.incompleteReadback);
         _backOff();
@@ -868,28 +795,27 @@ final class RetrecCaptureScheduler {
       final refreshAt = _comparison.refreshAt(unchangedRefreshInterval);
       // The deadline is checked again after the comparison, which takes time, right before the probe.
       final isUnchanged =
-          !masks.moved &&
           refreshAt != null &&
           now() < refreshAt &&
           _comparison.isEqualToAccepted(frameKey, pixels) &&
           now() < refreshAt;
       compare.stop();
+      _recordWork();
       if (isUnchanged) {
         final isRecorded = await _isLastFrameRecorded(runId);
-        // Revalidated before anything is reported: a mask change (also one undone meanwhile) or a retirement while
-        // native answered discards the pixels without a notice.
-        if (!canUsePixels()) {
+        // Checked before anything is reported: a retirement while native answered discards the pixels without a notice.
+        if (isInvalidated()) {
           _comparison.dropAcceptedFrame();
           return discarded();
         }
-        // Retired runs already failed the check above. A null reply here means the probe timed out with valid masks.
+        // Retired runs already failed the check above. A null reply here means the probe timed out.
         if (isRecorded == null) {
           notifyFailure(RetrecCaptureFailureReason.unchangedReplyTimeout);
           _comparison.dropAcceptedFrame();
           return RetrecCaptureOutcome.invalidated;
         }
         // The refresh deadline may pass while native answers; the pixels in hand are then sent in this slot.
-        if (isRecorded && !masks.moved && now() < refreshAt) {
+        if (isRecorded && now() < refreshAt) {
           stats.recordSkipped(walk: walk.elapsed, readback: readback.elapsed, compare: compare.elapsed);
           return RetrecCaptureOutcome.unchanged;
         }
@@ -897,13 +823,9 @@ final class RetrecCaptureScheduler {
       stage = RetrecCaptureStage.encode;
       _comparison.dropAcceptedFrame();
       final encode = Stopwatch()..start();
-      // No await between the final check, the additional mask and queuing both frame messages.
+      // No await between the final check and queuing both frame messages.
       if (isInvalidated()) return discarded();
-      final isRetainable =
-          !oversized && pixels.buffer.lengthInBytes <= RetrecFrameComparisonService.maxRetainedBytes && !masks.moved;
-      if (!isRetainable) _pendingMasks = null;
-      _isAwaitingReply = true;
-      final drewUnion = masks.moved && masks.applyUnion(pixels, imageWidth, imageHeight, pixelRatio);
+      final isRetainable = !oversized && pixels.buffer.lengthInBytes <= RetrecFrameComparisonService.maxRetainedBytes;
       final header = RetrecFrameMessage.header(
         imageWidth: frameKey.imageWidth,
         imageHeight: frameKey.imageHeight,
@@ -916,7 +838,7 @@ final class RetrecCaptureScheduler {
         timePassedMs: total.elapsedMilliseconds,
         geometryRevision: frameKey.geometryRevision,
         run: frameKey.run,
-        isOvermasked: frameKey.isOvermasked || drewUnion,
+        isOvermasked: frameKey.isOvermasked,
       );
       encode.stop();
       stage = RetrecCaptureStage.frameChannel;
@@ -946,17 +868,8 @@ final class RetrecCaptureScheduler {
       if (result == RetrecFrameResult.accepted && runId == _runId && run == captureRun) {
         _comparison.recordAccepted(startedAt);
       }
-      if (result == RetrecFrameResult.accepted &&
-          isRetainable &&
-          !masks.moved &&
-          !isInvalidated() &&
-          !_hasSampleFault(masks) &&
-          _isStillRetainable(root, masks) &&
-          // App code in that sample (a paint transform) may have stopped or retired this capture, which dropped any
-          // retained copy; keep it dropped.
-          isCurrent()) {
-        // The capture's masks are still valid, so the policy is the one it started under.
-        _comparison.retain(frameKey, pixels, hideMaskRevision);
+      if (result == RetrecFrameResult.accepted && isRetainable && isCurrent()) {
+        _comparison.retain(frameKey, pixels);
       }
       stats.record(
         result: result,
@@ -992,21 +905,6 @@ final class RetrecCaptureScheduler {
         onNativeReady();
       }
     }).ignore();
-  }
-
-  /// A post-frame change can reach native's answer without another frame. A sample that fails only keeps the accepted
-  /// frame out of the comparison: the outcome, the submitted pixels and native readiness stay as they are. The sample
-  /// can run app code, so the caller checks again afterwards that the capture is still current.
-  bool _isStillRetainable(RenderRetrecRoot root, RetrecMaskHistory masks) {
-    try {
-      masks.sample(root);
-      return !masks.invalid && !masks.moved;
-    } on OutOfMemoryError {
-      stats.outOfMemoryErrors++;
-    } catch (error, stack) {
-      _failures.reportFailure('capture: retention check', error, stack);
-    }
-    return false;
   }
 
   /// The health message for a capture equal to the retained frame: whether native needs no resend. A failure counts
@@ -1052,6 +950,3 @@ final class RetrecCaptureScheduler {
     return math.max(1, math.max(size.width / targetWidth, size.height / targetHeight));
   }
 }
-
-/// What a sample of a pending capture's `masks` threw in a frame produced meanwhile, with its stack.
-typedef _SampleFault = ({RetrecMaskHistory masks, Object error, StackTrace stack});

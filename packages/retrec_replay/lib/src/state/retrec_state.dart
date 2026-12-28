@@ -66,7 +66,29 @@ final class RetrecJsonState implements RetrecState {
   Object? toJson() => value;
 
   @override
-  bool operator ==(Object other) => other is RetrecJsonState && _equality.equals(value, other.value);
+  bool operator ==(Object other) => other is RetrecJsonState && _isSame(value, other.value);
+
+  /// What [_equality] finds for JSON values. It would hash the content of a nested map again at every level above it.
+  static bool _isSame(Object? first, Object? second) {
+    if (identical(first, second)) return true;
+    if (first is Map && second is Map) {
+      if (first.length != second.length) return false;
+      for (final MapEntry(:key, :value) in first.entries) {
+        final other = second[key];
+        if (other == null && !second.containsKey(key)) return false;
+        if (!_isSame(value, other)) return false;
+      }
+      return true;
+    }
+    if (first is List && second is List) {
+      if (first.length != second.length) return false;
+      for (var i = 0; i < first.length; i++) {
+        if (!_isSame(first[i], second[i])) return false;
+      }
+      return true;
+    }
+    return _equality.equals(first, second);
+  }
 
   @override
   int get hashCode => _equality.hash(value);

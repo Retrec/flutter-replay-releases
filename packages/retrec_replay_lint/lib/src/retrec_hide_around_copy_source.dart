@@ -3,6 +3,7 @@ import 'package:analyzer/analysis_rule/rule_context.dart';
 import 'package:analyzer/analysis_rule/rule_visitor_registry.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
+import 'package:analyzer/dart/element/element.dart';
 import 'package:analyzer/error/error.dart';
 
 import 'retrec_ast_utils.dart';
@@ -50,7 +51,11 @@ class _Visitor extends SimpleAstVisitor<void> {
 
   static const Map<String, List<String>> _functionTargets = {
     'showDialog': ['builder'],
+    'showAdaptiveDialog': ['builder'],
     'showGeneralDialog': ['pageBuilder'],
+    'showCupertinoDialog': ['builder'],
+    'showCupertinoModalPopup': ['builder'],
+    'showCupertinoSheet': ['builder', 'pageBuilder', 'scrollableBuilder'],
     'showModalBottomSheet': ['builder'],
     'showBottomSheet': ['builder'],
     'showMenu': ['items'],
@@ -62,9 +67,13 @@ class _Visitor extends SimpleAstVisitor<void> {
     'DropdownButtonFormField': ['items'],
     'Draggable': ['feedback'],
     'LongPressDraggable': ['feedback'],
-    'CupertinoContextMenu': ['child'],
+    'CupertinoContextMenu': ['child', 'builder'],
     'OverlayEntry': ['builder'],
+    'SnackBar': ['content'],
     'ReorderableListView': ['children', 'itemBuilder'],
+    'ReorderableList': ['itemBuilder'],
+    'SliverReorderableList': ['itemBuilder'],
+    'SearchAnchor': ['suggestionsBuilder'],
   };
 
   @override
@@ -72,6 +81,15 @@ class _Visitor extends SimpleAstVisitor<void> {
     final ctor = asConstructorCall(node);
     if (ctor != null) {
       _checkArgs(node, _constructorTargets[ctor.typeName], ctor.argumentList);
+      return;
+    }
+    // `ScaffoldState.showBottomSheet` takes its builder by position.
+    final first = node.argumentList.arguments.firstOrNull;
+    final isScaffoldState = node.realTarget?.staticType?.element?.name == 'ScaffoldState';
+    if (isScaffoldState && node.methodName.name == 'showBottomSheet' && first is Expression) {
+      final isCopy =
+          index.hasEnabledRetrecHideAncestor(node, isThroughCallbacks: true) && !index.containsEnabledRetrecHide(first);
+      if (isCopy) rule.reportAtNode(node);
       return;
     }
     _checkArgs(node, _functionTargets[node.methodName.name], node.argumentList);
@@ -91,14 +109,27 @@ class _Visitor extends SimpleAstVisitor<void> {
 
   void _checkArgs(AstNode node, List<String>? argNames, ArgumentList argumentList) {
     if (argNames == null) return;
-    if (!index.hasEnabledRetrecHideAncestor(node)) return;
+    if (!index.hasEnabledRetrecHideAncestor(node, isThroughCallbacks: true)) return;
 
     for (final name in argNames) {
       final arg = namedArgumentNode(argumentList, name);
-      if (arg != null && !index.containsEnabledRetrecHide(arg.argumentExpression)) {
+      if (arg != null && !_buildsHide(arg.argumentExpression)) {
+        // The view of a `SearchAnchor` shows its suggestions, so a hide there covers them.
+        if (name == 'suggestionsBuilder' && _buildsHide(namedArgument(argumentList, 'viewBuilder'))) return;
         rule.reportAtNode(node);
         return;
       }
     }
+  }
+
+  /// Whether what [argument] builds has an enabled hide. A builder of suggestions can return a `Future`, which the index
+  /// takes for a callback, so the body is searched, also that of a tear-off.
+  bool _buildsHide(Expression? argument) {
+    final body = switch (argument) {
+      FunctionExpression(:final body) => body,
+      SimpleIdentifier(:final ExecutableElement element) => index.declarationFor(element),
+      _ => null,
+    };
+    return index.containsEnabledRetrecHide(body ?? argument);
   }
 }

@@ -149,7 +149,15 @@ final class RetrecParameterRedactorService {
   static bool _hasSplitUserInfo(String body) {
     if (!RetrecUrlUserInfoSanitizerService.hasAtOrSplitEscape(body)) return false;
     if (RetrecUrlUserInfoSanitizerService.hasSplitEscape(body)) return true;
-    return RetrecUrlUserInfoSanitizerService.withoutSplitQueryUserInfo(body, <int>[], <int>[]).truncated;
+    try {
+      return RetrecUrlUserInfoSanitizerService.withoutSplitQueryUserInfo(body, <int>[], <int>[]).truncated;
+    } on FormatException {
+      // Thrown only once split user information was found, when it holds an escape that is not UTF-8.
+      return true;
+    } on ArgumentError {
+      // As above, for a '%' without two hex digits.
+      return true;
+    }
   }
 
   String? _redactedField(String body, int start, int nameEnd, int end) {

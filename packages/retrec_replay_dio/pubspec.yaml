@@ -1,6 +1,6 @@
 name: retrec_replay_dio
 description: Records Dio requests as Retrec API request events. Credentials are redacted as by the Retrec Android OkHttp interceptor, and header values are also checked for URL parameters.
-version: 1.0.3
+version: 1.0.6
 publish_to: none
 
 environment:
@@ -16,7 +16,7 @@ dependencies:
     git:
       url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay
-      ref: v1.0.3
+      ref: v1.0.6
   dio: ^5.9.0
 
 dev_dependencies:

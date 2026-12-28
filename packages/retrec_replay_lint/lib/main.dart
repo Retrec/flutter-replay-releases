@@ -5,8 +5,11 @@ import 'src/retrec_hide_around_copy_source.dart';
 import 'src/retrec_hide_image_of_widget.dart';
 import 'src/retrec_hide_in_animated_switch.dart';
 import 'src/retrec_hide_in_removed_list_item.dart';
+import 'src/retrec_hide_inside_skeleton.dart';
 import 'src/retrec_hide_outside_hero.dart';
+import 'src/retrec_hide_outside_open_container.dart';
 import 'src/retrec_hide_painted_directly.dart';
+import 'src/retrec_navigator_observer_in_build.dart';
 
 /// Top-level plugin instance discovered by the Dart Analysis Server.
 final plugin = RetrecReplayLintPlugin();
@@ -20,10 +23,13 @@ class RetrecReplayLintPlugin extends Plugin {
   void register(PluginRegistry registry) {
     registry
       ..registerWarningRule(RetrecHideOutsideHero())
+      ..registerWarningRule(RetrecHideOutsideOpenContainer())
       ..registerWarningRule(RetrecHideInRemovedListItem())
       ..registerWarningRule(RetrecHideInAnimatedSwitch())
       ..registerWarningRule(RetrecHideAroundCopySource())
       ..registerWarningRule(RetrecHideImageOfWidget())
-      ..registerWarningRule(RetrecHidePaintedDirectly());
+      ..registerWarningRule(RetrecHidePaintedDirectly())
+      ..registerWarningRule(RetrecHideInsideSkeleton())
+      ..registerWarningRule(RetrecNavigatorObserverInBuild());
   }
 }

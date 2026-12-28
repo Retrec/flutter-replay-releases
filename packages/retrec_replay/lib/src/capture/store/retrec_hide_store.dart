@@ -22,11 +22,11 @@ abstract final class RetrecHideStore {
 
   static bool get hasDetachedHiddenLayers => _impl.hasDetachedHiddenLayers;
 
-  static void bumpMaskRevision() => _impl.bumpMaskRevision();
+  static int bumpMaskRevision() => _impl.bumpMaskRevision();
 
   static void recordHiddenHideRemoval() => _impl.recordHiddenHideRemoval();
 
-  static void attachHide(
+  static int? attachHide(
     RenderRetrecHide hide,
     WeakReference<ContainerLayer>? detachedEntry, {
     required bool masksCapture,

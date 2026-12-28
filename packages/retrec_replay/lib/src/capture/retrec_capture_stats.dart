@@ -14,21 +14,10 @@ final class RetrecCaptureStats {
   /// frame; native got a health message.
   int skippedUnchanged = 0;
 
-  /// Attempts discarded before handoff because mask coverage was uncertain at the decision, in every run so far: a new
-  /// run, a stop or a restart does not reset it. Compare two readings to count the discards of one interval.
-  /// A simultaneous pause or geometry change still counts once. A later mask change cannot reclassify a drop.
-  /// The scheduler requests a fresh capture without reporting a failure.
+  /// Attempts dropped because the masks of the frame do not cover what its image can show: a hide turned on over a live
+  /// texture during the read-back, or the painted layers still held those of a removed hide or a moved follower. Counts
+  /// every run so far. The scheduler takes a fresh capture without reporting a failure.
   int privacyDiscards = 0;
-
-  /// Captures started in the next composited frame after a privacy discard, instead of a capture interval later. Never
-  /// reset.
-  int privacyRetries = 0;
-
-  /// Frames produced while a capture was pending, whose masks and policy were checked again on the UI thread. Not part
-  /// of the walk times below.
-  int pendingWalks = 0;
-  Duration totalPendingWalk = Duration.zero;
-  Duration maxPendingWalk = Duration.zero;
 
   int lastHiddenLayers = 0;
   int lastBytes = 0;
@@ -40,7 +29,7 @@ final class RetrecCaptureStats {
   /// Rasterization and GPU-to-CPU read-back (asynchronous, off the UI thread), for sent and skipped captures.
   Duration totalReadback = Duration.zero;
 
-  /// UI-thread time to apply any additional mask for movement and build the frame header.
+  /// UI-thread time to build the frame header.
   Duration totalEncode = Duration.zero;
 
   /// UI-thread time to compare the pixels with the last accepted frame, for sent and skipped captures.
@@ -87,12 +76,6 @@ final class RetrecCaptureStats {
     _recordRendered(walk, readback, compare);
   }
 
-  void recordPendingWalk(Duration walk) {
-    pendingWalks++;
-    totalPendingWalk += walk;
-    if (walk > maxPendingWalk) maxPendingWalk = walk;
-  }
-
   void _recordRendered(Duration walk, Duration readback, Duration compare) {
     totalWalk += walk;
     if (walk > maxWalk) maxWalk = walk;
@@ -125,10 +108,6 @@ final class RetrecCaptureStats {
       'avgCompareMs': average(totalCompare, rendered),
       'maxCompareMs': maxCompare.inMicroseconds / 1000,
       'privacyDiscards': privacyDiscards,
-      'privacyRetries': privacyRetries,
-      'pendingWalks': pendingWalks,
-      'avgPendingWalkMs': average(totalPendingWalk, pendingWalks),
-      'maxPendingWalkMs': maxPendingWalk.inMicroseconds / 1000,
     };
   }
 }

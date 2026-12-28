@@ -12,12 +12,12 @@ dependencies:
     git:
       url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay
-      ref: v1.0.3
+      ref: v1.0.6
   retrec_replay_dio:
     git:
       url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay_dio
-      ref: v1.0.3
+      ref: v1.0.6
 ```
 
 ```dart
@@ -71,6 +71,36 @@ is recorded without it. This includes a response first seen in an error recorded
 reaches this interceptor after its token was cancelled), and its parts. Interceptors that fabricate or re-point
 responses are the app's responsibility.
 
+An interceptor that refreshes the token after a 401 and sends the request again completes the first exchange, so add
+`RetrecDioInterceptor` before it and retry with a copy of the options. Both the 401 and the retry are then recorded:
+
+```dart
+dio.interceptors
+  ..add(RetrecDioInterceptor())
+  ..add(
+    InterceptorsWrapper(
+      onRequest: (options, handler) {
+        options.headers['Authorization'] = 'Bearer ${session.accessToken}';
+        handler.next(options);
+      },
+      onError: (error, handler) async {
+        final request = error.requestOptions;
+        final isRetry = request.extra['isRetry'] == true;
+        if (error.response?.statusCode != 401 || isRetry) return handler.next(error);
+        try {
+          await session.refresh(); // with another Dio, so that it does not wait for this one
+          final retry = request.copyWith(extra: {...request.extra, 'isRetry': true});
+          handler.resolve(await dio.fetch<dynamic>(retry));
+        } on DioException catch (retryError) {
+          handler.next(retryError);
+        } catch (_) {
+          handler.next(error); // the refresh failed; without this call the request never completes
+        }
+      },
+    ),
+  );
+```
+
 A request cancelled with a `CancelToken` is recorded with its endpoint and method only, with the error `DioException`,
 at the time this interceptor's `onError` observes the cancellation (two reports of one shared cancellation can carry
 different times). An error that is a token's cancellation, or whose options identify a cancelled token (also a copy of
@@ -81,7 +111,8 @@ requests sharing a token or an options object is best effort, and cancellation r
 only. A request sent with the token whose exchange an earlier interceptor completed (not recorded) stays pending, so a
 cancellation can be recorded for it instead of for a cancelled request, and a cancelled request then goes unrecorded.
 Cancellation is recorded only for a token set on the options before this interceptor's `onRequest`: add it after
-interceptors that assign or replace `options.cancelToken`.
+interceptors that assign or replace `options.cancelToken`. `dio.close(force: true)` ends running requests with an
+ordinary connection error, which counts as an `ApiError`: cancel them with a `CancelToken` first.
 
 To suppress the `ApiError` UX issue for a request, mark its options. Dio still delivers the same response or exception.
 
@@ -106,6 +137,23 @@ for `ExcessiveApiCalls`. A returned report with `ignoreExcessiveApiCalls: true` 
 skips its fingerprint. If the ignore predicate throws, the SDK skips the fingerprint and keeps normal API
 reporting. For eligible requests, the fingerprint uses the original URL and headers, even after a transform.
 A random key limits matching to the current Dart isolate. In-flight tracking for spinners is independent.
+
+If you record JSON bodies, name the private fields with `RetrecDioInterceptor.withRedactedJsonFields`:
+
+```dart
+dio.interceptors.add(
+  RetrecDioInterceptor.withRedactedJsonFields(
+    redactedJsonFields: const {'password', 'cardNumber', 'iban'},
+    captureRequestBody: true,
+    captureResponseBody: true,
+  ),
+);
+```
+
+The whole value of each named field is recorded as `<redacted>`, at any depth and also when the preview cuts it. Names
+ignore case; there are no default names. JSON text inside a JSON string is not searched, so name the field that holds
+it. JSON sent with a form `Content-Type` is searched too. Use either this list or `transform`, which can change anything
+in the report.
 
 Credentials in standard authentication and cookie headers and common secret URL parameters are always redacted (or left
 out when you skip them) (`RetrecApiRequestBuilder.defaultRedactedHeaders` and `defaultRedactedUrlParameters`); no option
@@ -241,8 +289,8 @@ field whose value holds a login or a nested private parameter, or whose name has
 value. A body whose login runs across several fields is left out whole, and a response preview cut inside a field name
 leaves that field out. A form response that a custom transformer decoded to an object is recorded without its body. A
 request's `Content-Type` is checked both before the body is kept and when the exchange completes, so a later
-interceptor that changes or removes that header cannot get a private field recorded. JSON and any other body are
-recorded as captured. What `transform` returns gets the same rules again, but its `endpoint` and `error` are recorded
+interceptor that changes or removes that header cannot get a private field recorded. Any other body is recorded as
+captured, except for the JSON fields you name (see above). What `transform` returns gets the same rules again, but its `endpoint` and `error` are recorded
 as returned, and a form body only gets them while the headers keep its `Content-Type`. A cancelled request is marked as
 such and is no `ApiError`. A request with a body is never counted for `ExcessiveApiCalls`, because its body is not
 compared. A `RetrecApiRequest` passed to `Retrec.addApiRequest` by hand bypasses the builder's redaction; the native

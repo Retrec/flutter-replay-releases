@@ -98,6 +98,7 @@ class _Visitor extends SimpleAstVisitor<void> {
       if (isEnabledRetrecHide(current)) {
         return null;
       }
+      if (isOutsideSubtree(current)) break;
       final call = asConstructorCall(current);
       if (call != null && _isAnimatedVisibilityWidget(call, node)) {
         outermostAnimated = current;
@@ -123,7 +124,7 @@ class _Visitor extends SimpleAstVisitor<void> {
       );
     }
 
-    if (depth >= maxResolutionDepth || current == null) return null;
+    if (depth >= maxResolutionDepth || current == null || isOutsideSubtree(current)) return null;
     for (final site in index.callerSitesForEnclosing(current)) {
       final result = _findEnclosingAnimatedWidget(site, depth: depth + 1, visited: visited);
       if (result != null) return result;
@@ -142,11 +143,11 @@ class _Visitor extends SimpleAstVisitor<void> {
       case 'Visibility':
         if (!_isInsideNamedArg(call.argumentList, 'child', descendant)) return false;
         final flag = namedArgument(call.argumentList, 'visible');
-        return flag != null && evaluateConstantBool(flag) == null;
+        return flag != null && evaluateConstantBool(flag) == null && !isConstantBool(flag);
       case 'Offstage':
         if (!_isInsideNamedArg(call.argumentList, 'child', descendant)) return false;
         final flag = namedArgument(call.argumentList, 'offstage');
-        return flag != null && evaluateConstantBool(flag) == null;
+        return flag != null && evaluateConstantBool(flag) == null && !isConstantBool(flag);
       default:
         return false;
     }

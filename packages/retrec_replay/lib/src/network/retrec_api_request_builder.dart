@@ -72,9 +72,15 @@ import 'service/redaction/retrec_default_redaction_rules.dart';
 /// (`user[password]`, `auth.token`) or encoded: a redacted field keeps its name with the value [redactedValue], a
 /// skipped one is left out. A name with an escape that is not two hex digits or not UTF-8 has its value redacted, and so
 /// has a field whose decoded value holds a redacted or skipped parameter or URL user information. A form in which user
-/// information runs across several fields is left out whole. Other bodies, such as JSON, are recorded as passed. A
-/// [RetrecApiRequest] built without this class and passed to `Retrec.addApiRequest` bypasses the builder's redaction; the
-/// native recorder still applies its size limits.
+/// information runs across several fields is left out whole.
+///
+/// In every body, the value of each JSON field named in `redactedJsonFields` is replaced by [redactedValue], at any
+/// depth and whatever its type, also when the end of a preview cuts it. Names match case-insensitively and otherwise as
+/// written; there are no default names, and the rest of the body is recorded as passed. JSON text inside a JSON string
+/// is not searched: name the field that holds it. Only valid JSON is searched reliably: use `transform` or leave out
+/// other bodies. JSON sent with a form type is searched too, and then redacted as a form. A [RetrecApiRequest] built
+/// without this class and passed to `Retrec.addApiRequest` bypasses the builder's redaction; the native recorder still
+/// applies its size limits.
 ///
 /// Used by `retrec_replay_http` and `retrec_replay_dio`; other HTTP stacks can use it directly.
 final class RetrecApiRequestBuilder {
@@ -85,6 +91,7 @@ final class RetrecApiRequestBuilder {
     Set<String> skippedHeaders = const <String>{},
     Set<String> redactedUrlParameters = const <String>{},
     Set<String> skippedUrlParameters = const <String>{},
+    Set<String> redactedJsonFields = const <String>{},
   }) : _impl = RetrecApiRequestBuilderImpl(
          captureRequestBody: captureRequestBody,
          captureResponseBody: captureResponseBody,
@@ -92,6 +99,7 @@ final class RetrecApiRequestBuilder {
          skippedHeaders: skippedHeaders,
          redactedUrlParameters: redactedUrlParameters,
          skippedUrlParameters: skippedUrlParameters,
+         redactedJsonFields: redactedJsonFields,
        );
 
   /// Header names always redacted. Flutter adds token, API key, session token and CSRF token headers, the Firebase
@@ -222,9 +230,9 @@ final class RetrecApiRequestBuilder {
 
 /// For Retrec's own integrations: exported by `retrec_replay_internal.dart` only, not a public API.
 ///
-/// [body] as [builder] would record it: a URL-encoded form is redacted field by field, or `null` when it cannot be
-/// (see [RetrecApiRequestBuilder]), decided by [contentType], the `Content-Type` values of the request or response the
-/// body belongs to, joined with commas, with the same rules and the builder's configured names. An integration calls
+/// [body] as [builder] would record it: a URL-encoded form is redacted field by field, or `null` when it cannot be, and
+/// any other body loses the values of the configured JSON fields (see [RetrecApiRequestBuilder]). [contentType] decides
+/// which: the `Content-Type` values of the request or response the body belongs to, joined with commas, with the same rules and the builder's configured names. An integration calls
 /// this when it takes a request body, with the `Content-Type` the body is sent with, before it keeps the body for the
 /// response: a header changed or removed later (by an inner client or a later Dio interceptor) then cannot get a
 /// private form recorded. It also calls this for a response body it adds to a report built before the body arrived.

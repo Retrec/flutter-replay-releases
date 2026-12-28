@@ -443,6 +443,7 @@ final class RetrecRuntime with WidgetsBindingObserver implements RetrecPlatformL
   @override
   void onRecordingStarted(String sessionId) {
     if (!_isRecordingStopped) {
+      if (sessionId != _sessionId) RetrecErrorReporter.onRecordingStarted();
       _sessionId = sessionId;
       sampler.isRecording = true;
       ux.onRecordingStateChanged();

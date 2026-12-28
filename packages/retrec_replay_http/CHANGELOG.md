@@ -1,3 +1,15 @@
+## 1.0.6
+
+* New `RetrecHttpClient.withRedactedJsonFields`: records `<redacted>` instead of the values of the JSON fields you name,
+  in request and response bodies.
+* With `captureResponseBody`, a response whose body breaks off while the app reads it is recorded with the error type, and
+  as cancelled when the request was aborted. It looked like a complete response. It is no `ApiError` unless its status is.
+* A request that `close()` ends before its response arrives is recorded as cancelled, no longer as an `ApiError`. So is
+  one whose response body `close()` breaks off.
+* A response is no longer lost when `captureResponseBody` meets a form with a login across fields and a malformed `%`
+  escape. It is recorded without that body. Such a request form no longer counts as an SDK failure.
+* README: request markers are lost when a client such as `RetryClient` copies the request; use the predicates there.
+
 ## 1.0.3
 
 * **Changed:** the package is now `retrec_replay_http` (`coryn_replay_http` before) and needs `retrec_replay` 1.0.3.

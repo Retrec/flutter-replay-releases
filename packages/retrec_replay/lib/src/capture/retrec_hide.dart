@@ -11,12 +11,15 @@ import 'package:material_ui/material_ui.dart' as material_ui show Material, Mate
 import '../core/servicelocator/retrec_service_locator.dart';
 import '../platform/retrec_default_platform.dart';
 import '../platform/retrec_platform.dart';
+import 'retrec_hide_when.dart';
 import 'store/retrec_hide_store.dart';
 
-/// Hides [child] from UI captures: it is recorded as a black rectangle covering its bounds plus [padding]. Where
+/// Hides [child] from UI captures: it is recorded as a black rectangle covering its bounds plus [padding], on every
+/// capture unless [hideWhen] says otherwise. Where
 /// `Retrec.isSupported` is false it returns [child] unchanged.
 ///
 /// Hiding is **best effort**. **Always verify** in your own app that the content stays hidden in the captures.
+/// `FLAG_SECURE` and `SensitiveContent` hide nothing from them.
 ///
 /// Masking happens before blur, magnifiers, image filters and shaders are applied, and everything [child] paints is
 /// removed, including overflow outside its bounds. Clips apply to the black rectangle like they would to the content.
@@ -54,10 +57,11 @@ import 'store/retrec_hide_store.dart';
 /// dragged row is painted in the Overlay), inside `CupertinoContextMenu.child`, and around the content you pass to
 /// `showDialog`, `showGeneralDialog`, `showModalBottomSheet`, `showBottomSheet`, menus (`showMenu`, `PopupMenuButton`
 /// and `DropdownButton` items) and `Draggable.feedback`, in overlay entries that show the same data and around custom
-/// painters that draw it. A `Hero` below a hidden `RetrecHide`, also one that a `FloatingActionButton`, `SnackBar`,
-/// `MaterialBanner` or Cupertino navigation bar builds itself, is covered as well, but the whole Navigator is black while
-/// it flies. The search field in the view that a `SearchAnchor` below a hidden `RetrecHide` opens is masked too; its
-/// suggestions are not.
+/// painters that draw it. An `OpenContainer` (`animations` package) draws both its contents in a new route while it
+/// opens and closes, so put `RetrecHide` inside its `closedBuilder` and `openBuilder`. A `Hero` below a hidden
+/// `RetrecHide`, also one that a `FloatingActionButton`, `SnackBar`, `MaterialBanner` or Cupertino navigation bar
+/// builds itself, is covered as well, but the whole Navigator is black while it flies. The search field in the view
+/// that a `SearchAnchor` below a hidden `RetrecHide` opens is masked too; its suggestions are not.
 ///
 /// An image is no widget subtree, and no `RetrecHide` inside its source reaches it. An effect in app or library code
 /// that takes an image of a widget with `toImage` or `toImageSync` (of a `RenderRepaintBoundary`, a layer or a scene)
@@ -80,8 +84,8 @@ import 'store/retrec_hide_store.dart';
 /// hidden text.
 ///
 /// While anything is masked, captures fail if a custom render object paints its own `FollowerLayer` instead of using
-/// `CompositedTransformFollower`: the SDK cannot tell whether that layer follows hidden content. A capture still
-/// pending when such a layer first paints is discarded, and a `RetrecRoot` below such a layer is recorded black.
+/// `CompositedTransformFollower`: the SDK cannot tell whether that layer follows hidden content. A
+/// `RetrecRoot` below such a layer is recorded black.
 ///
 /// A custom render object must paint this widget with `PaintingContext.paintChild`, as Flutter requires. One that calls
 /// its render object's `paint` itself puts the content into its own picture, where no mask reaches it. **To protect
@@ -107,14 +111,27 @@ import 'store/retrec_hide_store.dart';
 /// of its own inside the switched child. A setting shared with the incoming child would, turned off for the new
 /// content, also unmask the old private content during its fade.
 ///
+/// Glass that lies on top of hidden content needs `hideWhen: RetrecHideWhen.onOtherHiddenUnderneath(...)`, which hides
+/// [child] only while other hidden content is within its reach. What [child] draws outside its bounds, enlarged by
+/// [padding], is then never captured.
+///
 /// The SDK records no screen text anywhere; this widget only masks captured pixels. Touch recording can be enabled or
 /// disabled only per screen, and must also be enabled in the `Retrec.startRecording` configuration: disable it on the
 /// entire PIN screen with `RetrecScreen(name: 'PIN', isDialog: false, enableTouchRecording: false, child: pinPad)`.
 class RetrecHide extends StatelessWidget {
-  const RetrecHide({super.key, this.hide = true, this.padding = EdgeInsets.zero, required this.child});
+  const RetrecHide({
+    super.key,
+    this.hide = true,
+    this.hideWhen = const RetrecHideWhen.always(),
+    this.padding = EdgeInsets.zero,
+    required this.child,
+  });
 
   /// Whether hiding is enabled.
   final bool hide;
+
+  /// On which UI captures an enabled hide hides [child].
+  final RetrecHideWhen hideWhen;
 
   /// Extra hidden area around [child], in logical pixels.
   final EdgeInsets padding;
@@ -137,6 +154,7 @@ class RetrecHide extends StatelessWidget {
     // the same everywhere, so a GlobalKey move keeps the child's state. The bundled one stays outermost, as before.
     return _RetrecHideBoundary(
       hide: hide,
+      hideWhen: hideWhen,
       padding: padding,
       child: flutter_material.Material(
         type: flutter_material.MaterialType.transparency,
@@ -164,23 +182,45 @@ class RetrecHide extends StatelessWidget {
 }
 
 class _RetrecHideBoundary extends SingleChildRenderObjectWidget {
-  const _RetrecHideBoundary({required this.hide, required this.padding, required Widget super.child});
+  const _RetrecHideBoundary({
+    required this.hide,
+    required this.hideWhen,
+    required this.padding,
+    required Widget super.child,
+  });
 
   final bool hide;
+  final RetrecHideWhen hideWhen;
   final EdgeInsets padding;
+
+  bool get _isAlwaysHidden => hide && hideWhen is RetrecHideAlways;
+
+  double? get _conditionalRadius => switch (hideWhen) {
+    RetrecHideOnOtherHiddenUnderneath(:final additionalRadius) when hide => additionalRadius,
+    _ => null,
+  };
 
   @override
   RenderRetrecHide createRenderObject(BuildContext context) {
-    return RenderRetrecHide(hide: hide, padding: padding);
+    final hide = RenderRetrecHide(hide: _isAlwaysHidden, padding: padding, conditionalRadius: _conditionalRadius);
+    _hideElements[hide] = context as Element;
+    return hide;
   }
 
   @override
   void updateRenderObject(BuildContext context, RenderRetrecHide renderObject) {
     renderObject
-      ..hide = hide
+      ..hide = _isAlwaysHidden
+      ..conditionalRadius = _conditionalRadius
       ..padding = padding;
   }
 }
+
+final Expando<Element> _hideElements = Expando<Element>();
+
+/// The element that built [hide]; null for one that app code created. Its descendants include what the hide shows in an
+/// `OverlayPortal`, which is a render child of the Overlay.
+Element? captureHideElement(RenderRetrecHide hide) => _hideElements[hide];
 
 /// How many times an enabled hide was detached or disabled; selection UI can still show its old content for a frame.
 /// Not a member of the exported render object, so apps cannot reset it.
@@ -188,7 +228,9 @@ int get hiddenHideRemovals => RetrecHideStore.hiddenHideRemovals;
 @visibleForTesting
 set hiddenHideRemovals(int value) => RetrecHideStore.hiddenHideRemovals = value;
 
-// A flag can change twice between samples. A final snapshot of the flags would miss that interval.
+/// Rises each time a hide starts to cover more: it is enabled, attached while enabled, or gets a larger padding. Hiding
+/// less never raises it: an image built before is black there, which is safe. Turning off and on again does raise it, as
+/// the image may have been built in between.
 int get hideMaskRevision => RetrecHideStore.hideMaskRevision;
 
 UnmodifiableSetView<RenderRetrecHide> get attachedCaptureHides => RetrecHideStore.attachedCaptureHides;
@@ -202,11 +244,14 @@ bool get hasDetachedHiddenLayers => RetrecHideStore.hasDetachedHiddenLayers;
 ///
 /// Hiding is **best effort**. **Always verify** in your own app that the content stays hidden in the captures.
 class RenderRetrecHide extends RenderProxyBox {
-  RenderRetrecHide({required this._hide, required this._padding});
+  RenderRetrecHide({required this._hide, required this._padding, double? conditionalRadius})
+    : _conditionalRadius = _comparable(conditionalRadius);
+
+  /// NaN differs from itself, so each update with it would count as a change.
+  static double? _comparable(double? radius) => (radius?.isNaN ?? false) ? double.infinity : radius;
 
   // Keep the protection of the last successful paint until the next one has replaced its pixels.
   Rect? _paintedMask;
-  EdgeInsets? _paintedPadding;
   bool _protectPortal = false;
   WeakReference<ContainerLayer>? _detachedLayerEntry;
 
@@ -243,36 +288,41 @@ class RenderRetrecHide extends RenderProxyBox {
       _isDirectCopyHidden = hide;
     }
     final mask = hide ? maskRect : null;
-    final nextPadding = hide ? padding : null;
     super.paint(context, offset);
-    // A capture can begin between a late policy update and the repaint that retires
-    // the old protection. Size changes alone are ordinary movement.
-    if (_paintedPadding != null && _paintedPadding != nextPadding) RetrecHideStore.bumpMaskRevision();
-    _paintedPadding = nextPadding;
     _paintedMask = mask;
   }
 
   /// A snapshot of the attached render objects. Changing it cannot remove an active mask.
   static Set<RenderRetrecHide> get attachedHides => RetrecHideStore.attachedHidesSnapshot();
 
+  int _hiddenSinceRevision = 0;
+
   bool get hide => _hide;
   bool _hide;
   set hide(bool value) {
     if (_hide == value) return;
-    if (attached) RetrecHideStore.bumpMaskRevision();
+    if (value && attached) _hiddenSinceRevision = RetrecHideStore.bumpMaskRevision();
     if (_hide && attached) {
       RetrecHideStore.recordHiddenHideRemoval();
       // An offstage owner can have a visible OverlayPortal with no layer or a detached old one.
       // If the setting changes after paint, keep that overlay private for the remainder of this frame.
       if (captureLayer?.attached != true && !_protectPortal) {
         _protectPortal = true;
-        WidgetsBinding.instance.scheduleFrameCallback((_) {
-          _protectPortal = false;
-          if (attached && !masksCapture) RetrecHideStore.bumpMaskRevision();
-        });
+        WidgetsBinding.instance.scheduleFrameCallback((_) => _protectPortal = false);
       }
     }
     _hide = value;
+    markNeedsPaint();
+  }
+
+  /// With [hide] off, how far from its area other hidden content hides this subtree, in logical pixels, or null if
+  /// nothing does ([RetrecHideWhen.onOtherHiddenUnderneath]).
+  double? get conditionalRadius => _conditionalRadius;
+  double? _conditionalRadius;
+  set conditionalRadius(double? value) {
+    final radius = _comparable(value);
+    if (_conditionalRadius == radius) return;
+    _conditionalRadius = radius;
     markNeedsPaint();
   }
 
@@ -280,9 +330,25 @@ class RenderRetrecHide extends RenderProxyBox {
   EdgeInsets _padding;
   set padding(EdgeInsets value) {
     if (_padding == value) return;
-    if (attached && masksCapture) RetrecHideStore.bumpMaskRevision();
+    final isLarger =
+        value.left > _padding.left ||
+        value.top > _padding.top ||
+        value.right > _padding.right ||
+        value.bottom > _padding.bottom;
+    if (isLarger && attached && masksCapture) _hiddenSinceRevision = RetrecHideStore.bumpMaskRevision();
     _padding = value;
     markNeedsPaint();
+  }
+
+  @override
+  void performLayout() {
+    final before = hasSize ? size : null;
+    super.performLayout();
+    // A hide that grows covers more, like one with a larger padding.
+    if (before == null || !attached || !masksCapture) return;
+    if (size.width > before.width || size.height > before.height) {
+      _hiddenSinceRevision = RetrecHideStore.bumpMaskRevision();
+    }
   }
 
   @override
@@ -297,7 +363,8 @@ class RenderRetrecHide extends RenderProxyBox {
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
-    RetrecHideStore.attachHide(this, _detachedLayerEntry, masksCapture: masksCapture);
+    final revision = RetrecHideStore.attachHide(this, _detachedLayerEntry, masksCapture: masksCapture);
+    if (revision != null) _hiddenSinceRevision = revision;
     _detachedLayerEntry = null;
   }
 
@@ -322,6 +389,9 @@ class RenderRetrecHide extends RenderProxyBox {
 /// while the retained layer (including its portal children elsewhere) still belongs to the hidden frame. So does a
 /// parent's picture that holds a copy painted while hidden, until the parent paints it itself with [hide] off.
 extension CaptureMask on RenderRetrecHide {
+  /// The [hideMaskRevision] at which this hide last started to cover more.
+  int get hiddenSinceRevision => _hiddenSinceRevision;
+
   bool get masksCapture =>
       hide || _protectPortal || _isDirectCopyHidden || (_paintedMask != null && captureLayer?.attached == true);
 

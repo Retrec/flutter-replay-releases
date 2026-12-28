@@ -1,3 +1,11 @@
+## 1.0.6
+
+* New `RetrecDioInterceptor.withRedactedJsonFields`: records `<redacted>` instead of the values of the JSON fields you
+  name, in request and response bodies.
+* README: how to record the 401 and the retry of an interceptor that refreshes the token.
+* A captured form with a login across fields and a malformed `%` escape is recorded without that body, with the rest of
+  the report. It was reported as an error of the app, with a minimal report.
+
 ## 1.0.3
 
 * **Changed:** the package is now `retrec_replay_dio` (`coryn_replay_dio` before) and needs `retrec_replay` 1.0.3.

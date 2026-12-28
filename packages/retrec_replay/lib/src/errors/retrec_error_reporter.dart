@@ -4,12 +4,16 @@ import 'package:flutter/foundation.dart';
 
 import '../state/retrec_state.dart';
 import 'retrec_diagnostic_stack.dart';
+import 'retrec_error_throttle.dart';
 import 'store/retrec_error_reporter_store.dart';
 
 /// Records uncaught Flutter framework and platform-dispatcher errors as Retrec events. `Retrec.init` installs it.
 ///
 /// Dart errors do not crash the process, so the native crash reporting does not see them. Previous handlers keep
 /// running; a handler assigned later without chaining replaces Retrec's.
+///
+/// The same error (type, library, handler and stack) is recorded at most once per [RetrecErrorThrottle.interval],
+/// with the number of repeats left out before it.
 ///
 /// Errors that Retrec's packages caught in app callbacks and present themselves are not recorded: they are handled, and
 /// their stack can be app-supplied text.
@@ -56,6 +60,9 @@ abstract final class RetrecErrorReporter {
     };
   }
 
+  /// An error from before the session must not keep the same one out of it.
+  static void onRecordingStarted() => RetrecErrorReporterStore.throttle = RetrecErrorThrottle();
+
   /// Restores the handlers that Retrec still owns and allows another install, for `RetrecRuntime.debugReset`.
   static void debugReset() => RetrecErrorReporterStore.reset();
 
@@ -73,12 +80,18 @@ abstract final class RetrecErrorReporter {
   }) {
     try {
       if (isRecordingStopped()) return;
-      final frames = diagnosticFrames(stack, maxStackLines);
+      final type = error.runtimeType.toString();
+      final recordedLibrary = library != null && _libraryName.hasMatch(library) ? library : null;
+      final frames = diagnosticFrames(stack, maxStackLines)?.toList(growable: false);
+      final key = <Object?>[type, recordedLibrary, isFatal, ...?frames].join('\n');
+      final skippedRepeats = RetrecErrorReporterStore.throttle.take(key);
+      if (skippedRepeats == null) return;
       final state = RetrecJsonState(<String, Object?>{
-        'type': error.runtimeType.toString(),
-        'library': library != null && _libraryName.hasMatch(library) ? library : null,
+        'type': type,
+        'library': recordedLibrary,
         'uncaught': isFatal,
-        'stack': frames?.toList(growable: false),
+        'stack': frames,
+        'skippedRepeats': skippedRepeats,
       });
       addEvent(eventId, state);
     } catch (_) {

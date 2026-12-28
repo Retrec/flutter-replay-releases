@@ -4,6 +4,7 @@ import '../retrec_api_request.dart';
 import '../service/content/retrec_http_content_classifier_service.dart';
 import '../service/metadata/retrec_api_metadata_collector_service.dart';
 import '../service/redaction/retrec_default_redaction_rules.dart';
+import '../service/redaction/retrec_json_field_redactor_service.dart';
 import '../service/redaction/retrec_parameter_redactor_service.dart';
 
 /// Internal orchestrator backing the thin public [RetrecApiRequestBuilder].
@@ -15,11 +16,15 @@ final class RetrecApiRequestBuilderImpl {
     required Set<String> skippedHeaders,
     required Set<String> redactedUrlParameters,
     required Set<String> skippedUrlParameters,
+    required Set<String> redactedJsonFields,
   }) : _redactedHeaders = RetrecDefaultRedactionRules.foldedWith(const <String>{}, redactedHeaders),
        _skippedHeaders = RetrecDefaultRedactionRules.foldedWith(const <String>{}, skippedHeaders),
        _redactor = RetrecParameterRedactorService(
          RetrecDefaultRedactionRules.foldedWith(const <String>{}, skippedUrlParameters),
          RetrecDefaultRedactionRules.foldedWith(const <String>{}, redactedUrlParameters),
+       ),
+       _jsonRedactor = RetrecJsonFieldRedactorService(
+         RetrecDefaultRedactionRules.foldedWith(const <String>{}, redactedJsonFields),
        );
 
   final bool captureRequestBody;
@@ -27,6 +32,7 @@ final class RetrecApiRequestBuilderImpl {
   final Set<String> _redactedHeaders;
   final Set<String> _skippedHeaders;
   final RetrecParameterRedactorService _redactor;
+  final RetrecJsonFieldRedactorService _jsonRedactor;
 
   RetrecApiRequest build({
     required Uri url,
@@ -129,8 +135,9 @@ final class RetrecApiRequestBuilderImpl {
   ];
 
   String? recordableBody(String body, {required String? contentType, required bool isTruncated}) {
-    if (contentType == null) return body;
-    final headers = <MapEntry<String, String>>[MapEntry<String, String>('content-type', contentType)];
+    final headers = <MapEntry<String, String>>[
+      if (contentType != null) MapEntry<String, String>('content-type', contentType),
+    ];
     return _recordableBody(_collector(), headers, body, isTruncated: isTruncated);
   }
 
@@ -141,17 +148,20 @@ final class RetrecApiRequestBuilderImpl {
     redactor: _redactor,
   );
 
-  /// [body], redacted field by field when it is a URL-encoded form ([RetrecApiMetadataCollectorService.redactForm]).
+  /// [body] with the configured JSON fields redacted, whatever its type: JSON is also sent as plain text or as a form.
+  /// A URL-encoded form is then redacted field by field ([RetrecApiMetadataCollectorService.redactForm]).
   /// The form is recognised from the `Content-Type` values in [headers], those of the message the body belongs to,
   /// before the report redacts or skips them.
-  static String? _recordableBody(
+  String? _recordableBody(
     RetrecApiMetadataCollectorService collector,
     List<MapEntry<String, String>> headers,
     String? body, {
     required bool isTruncated,
   }) {
-    if (body == null || !RetrecHttpContentClassifierService.isFormContentType(headers)) return body;
-    return collector.redactForm(body, isTruncated: isTruncated);
+    if (body == null) return null;
+    final redacted = _jsonRedactor.redact(body);
+    if (!RetrecHttpContentClassifierService.isFormContentType(headers)) return redacted;
+    return collector.redactForm(redacted, isTruncated: isTruncated);
   }
 
   static RetrecApiRequestTruncation? _truncation(

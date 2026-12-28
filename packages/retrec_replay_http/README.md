@@ -12,12 +12,12 @@ dependencies:
     git:
       url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay
-      ref: v1.0.3
+      ref: v1.0.6
   retrec_replay_http:
     git:
       url: https://github.com/Retrec/flutter-replay-releases.git
       path: packages/retrec_replay_http
-      ref: v1.0.3
+      ref: v1.0.6
 ```
 
 ```dart
@@ -42,6 +42,10 @@ Without an opt-out, a real 404 still counts as an `ApiError` even though its rep
 Recording, front screen and request exclusions combine with OR. An explicit `false` cannot undo
 `RetrecRecordingUxIssue.apiError` on the recording or on the front screen.
 
+A marker, also `retrecIgnoreExcessiveApiCalls()`, belongs to the request object it was set on. A client around
+`RetrecHttpClient` that sends a copy, such as package:http's `RetryClient`, loses it. Use the `ignoreApiError` and
+`ignoreExcessiveApiCalls` predicates there.
+
 On Android versions with the UX bridge, returning `null` from `transform` also skips the request fingerprint used
 for `ExcessiveApiCalls`. A returned report with `ignoreExcessiveApiCalls: true` still records the API request and
 skips its fingerprint. If the ignore predicate throws, the SDK skips the fingerprint and keeps normal API
@@ -50,6 +54,21 @@ A random key limits matching to the current Dart isolate. In-flight tracking for
 The fingerprint is computed at the response headers. When a transform is present, it is sent only with the report,
 including any body preview. For the default unfiltered client, repeat-call tracking still runs at the response
 headers even if the body stays unread.
+
+If you record JSON bodies, name the private fields with `RetrecHttpClient.withRedactedJsonFields`:
+
+```dart
+final client = RetrecHttpClient.withRedactedJsonFields(
+  redactedJsonFields: const {'password', 'cardNumber', 'iban'},
+  captureRequestBody: true,
+  captureResponseBody: true,
+);
+```
+
+The whole value of each named field is recorded as `<redacted>`, at any depth and also when the preview cuts it. Names
+ignore case; there are no default names. JSON text inside a JSON string is not searched, so name the field that holds
+it. JSON sent with a form `Content-Type` is searched too. Use either this list or `transform`, which can change anything
+in the report.
 
 Credentials in standard authentication and cookie headers and common secret URL parameters are always redacted (or left
 out when you skip them) (`RetrecApiRequestBuilder.defaultRedactedHeaders` and `defaultRedactedUrlParameters`); no option
@@ -185,10 +204,10 @@ field: a redacted field keeps its name and loses its value, a skipped one is lef
 login or a nested private parameter, or whose name has malformed escapes, loses its whole value. A body whose login
 runs across several fields is left out whole, and a response preview cut inside a field name leaves that field out. A
 request's `Content-Type` is checked both before the body is kept and when the report is built, so an inner client that
-changes or removes that header cannot get a private field recorded. JSON and any other body are recorded as captured.
+changes or removes that header cannot get a private field recorded. Any other body is recorded as captured, except for the JSON fields you name (see above).
 What `transform` returns gets the same rules again, but its `endpoint` and `error` are recorded as returned, and a form
-body only gets them while the headers keep its `Content-Type`. A request aborted through `http.Abortable` is marked as
-cancelled and is no `ApiError`. A request with a body is never counted for `ExcessiveApiCalls`, because its body is not
+body only gets them while the headers keep its `Content-Type`. A request aborted through `http.Abortable`,
+or ended by closing this client before the response arrives, is marked as cancelled and is no `ApiError`. A request with a body is never counted for `ExcessiveApiCalls`, because its body is not
 compared. A failed response selected for a body preview counts as an `ApiError` when its headers arrive, also when the
 app never reads the body, unless the client has a `transform`, a `report` or a subclass, or the native SDK is older. A
 request counts as running until its response headers arrive, while the Android interceptor counts it until the body is
@@ -201,7 +220,8 @@ most 8,192 UTF-16 code units; a response preview records up to 8,192 UTF-16 code
 Dart's `Encoding.getByName` knows, otherwise as UTF-8, so a body in another charset such as UTF-16 or Windows-1252 gets
 a garbled preview), and the report is emitted when those bytes are collected or the body completes or fails, whichever
 comes first, or, for an eligible whole `gzip` response, at its first non-empty chunk when that still starts with 0x1F
-(without a preview), so leave `captureResponseBody` off for streams. A body the app listens to and cancels before then
+(without a preview), so leave `captureResponseBody` off for streams. A body that fails before its report is emitted adds
+the error type to it. A body the app listens to and cancels before then
 is reported without a response body when the cancellation triggers the report (package:http's `RetryClient` cancels the
 responses it retries), unless the preview's copy of a chunk of that body failed: then a cancellation reports nothing,
 as before. Such a report is marked truncated only when its metadata was cut. A response selected for a preview whose

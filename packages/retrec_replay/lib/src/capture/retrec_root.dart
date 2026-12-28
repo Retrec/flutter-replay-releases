@@ -68,6 +68,8 @@ class RenderRetrecRoot extends RenderProxyBox {
     final ux = RetrecRuntime.instance.ux;
     try {
       if (event is PointerDownEvent) {
+        // Something outside this root took the press, such as a chat button drawn above it.
+        if (_hits == null) return;
         ux.handlePointerDown(event, hits: _hits);
       } else if (event is PointerMoveEvent) {
         ux.handlePointerMove(event);

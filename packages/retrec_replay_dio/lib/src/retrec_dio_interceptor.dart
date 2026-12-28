@@ -189,6 +189,33 @@ class RetrecDioInterceptor extends Interceptor {
          skippedUrlParameters: skippedUrlParameters,
        );
 
+  /// Like the unnamed constructor, but instead of taking a [transform] it replaces the value of every JSON field named
+  /// in [redactedJsonFields] in a captured request or response body, at any depth (see [RetrecApiRequestBuilder]).
+  /// Bodies are recorded only with [captureRequestBody] and [captureResponseBody].
+  RetrecDioInterceptor.withRedactedJsonFields({
+    required Set<String> redactedJsonFields,
+    bool captureRequestBody = false,
+    bool captureResponseBody = false,
+    Set<String> redactedHeaders = const <String>{},
+    Set<String> skippedHeaders = const <String>{},
+    Set<String> redactedUrlParameters = const <String>{},
+    Set<String> skippedUrlParameters = const <String>{},
+    this._previewDecompressedGzipResponses = false,
+    this.ignoreExcessiveApiCalls,
+    this.ignoreApiError,
+    void Function(RetrecApiRequest request)? report,
+  }) : transform = null,
+       _report = report ?? Retrec.addApiRequest,
+       _builder = RetrecApiRequestBuilder(
+         captureRequestBody: captureRequestBody,
+         captureResponseBody: captureResponseBody,
+         redactedHeaders: redactedHeaders,
+         skippedHeaders: skippedHeaders,
+         redactedUrlParameters: redactedUrlParameters,
+         skippedUrlParameters: skippedUrlParameters,
+         redactedJsonFields: redactedJsonFields,
+       );
+
   final RetrecApiRequestBuilder _builder;
   final void Function(RetrecApiRequest request) _report;
   final bool Function(RequestOptions options)? ignoreExcessiveApiCalls;
